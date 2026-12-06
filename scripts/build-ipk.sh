@@ -6,7 +6,7 @@ set -eu
 export COPYFILE_DISABLE=1
 BIN=${1:?usage: build-ipk.sh BINARY ARCH [VERSION] [OUT_DIR]}
 ARCH=${2:?missing ARCH (e.g. mipsel-3.4, aarch64-3.10)}
-VERSION=${3:-0.0.1}
+VERSION=${3:-0.2.0}
 OUT=${4:-.}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)

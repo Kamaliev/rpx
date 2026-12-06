@@ -1,8 +1,7 @@
 import { useState, type FormEvent } from "react";
-import { api, colorFor, errorText, rate, raw, useRequest, useLiveResource } from "../api";
+import { api, errorText, rate, raw, useRequest, useLiveResource } from "../api";
 import { useConnections } from "../live";
-import { Icon } from "../icons";
-import { Badge, Err, Field, Head, Table } from "../ui";
+import { Err, Field, Head, Table } from "../ui";
 
 type Subscription =
   | { configured: false }
@@ -50,7 +49,7 @@ function SubscriptionForm({ current, onDone }: { current: Extract<Subscription, 
       onDone(result.configured && url ? "Imported " + nodes(result.nodes) : "Refresh interval saved");
     });
   }
-  return <form className="panel form" onSubmit={submit}>
+  return <form className="source-form subscription-form" onSubmit={submit}>
     <Field label="Group name"><input name="group" aria-label="Subscription group" defaultValue={current?.group || "home"} readOnly={!!current} required pattern="[A-Za-z0-9_\-]+" /></Field>
     <Field label={current ? "Replacement URL (optional)" : "Subscription URL"} grow>
       <input aria-label="Subscription URL" name="url" type="password" autoComplete="off" placeholder={current ? "Keep saved URL" : "https://…"} required={!current} />
@@ -73,7 +72,7 @@ function LinkForm({ onDone }: { onDone: (note: string) => void }) {
       onDone("Added " + server.name);
     });
   }
-  return <form className="panel form" onSubmit={submit}>
+  return <form className="source-form link-form" onSubmit={submit}>
     <Field label="Server link" grow><input aria-label="Server link" name="link" type="password" autoComplete="off" required placeholder="vless://… or socks5://…" /></Field>
     <Field label="Name (optional)"><input aria-label="Server name" name="name" maxLength={40} placeholder="Taken from the link" /></Field>
     <button className="primary" disabled={pending}>{pending ? "Checking…" : "Add server"}</button>
@@ -107,9 +106,8 @@ function Sources({ onChange }: { onChange: () => void }) {
   const rows = [
     ...(sub ? [[
       <b>{sub.group}</b>,
-      <Badge tone="info">subscription</Badge>,
+      "Subscription",
       <span>{nodes(sub.nodes)} · every {intervalText(sub.interval_seconds)}</span>,
-      sub.error ? <Badge tone="bad">refresh failed</Badge> : <Badge tone="good">ok</Badge>,
       <div className="row">
         <button onClick={() => { setEditing(!editing); setAdding(null); }}>{editing ? "Cancel" : "Edit"}</button>
         {sub.removable && <button className="danger" disabled={remove.pending} onClick={() => removeSource("subscription " + sub.group, "/subscription")}>Remove</button>}
@@ -117,32 +115,30 @@ function Sources({ onChange }: { onChange: () => void }) {
     ]] : []),
     ...manual.map(server => [
       <b>{server.name}</b>,
-      <Badge>{server.type}</Badge>,
+      server.type,
       <code>{server.address}</code>,
-      <Badge tone="good">saved</Badge>,
       <button className="danger" disabled={remove.pending} onClick={() => removeSource(server.name, "/servers/" + encodeURIComponent(server.name))}>Remove</button>,
     ]),
   ];
 
-  return <>
-    <div className="row split">
-      <h3>Sources</h3>
+  return <section className="server-section" aria-labelledby="sources-title">
+    <header className="server-heading">
+      <h2 id="sources-title">Server sources</h2>
       <div className="row">
-        <button className={adding === "link" ? "chosen" : ""} onClick={() => { setAdding(adding === "link" ? null : "link"); setEditing(false); }}>+ Server link</button>
-        <button className={adding === "subscription" ? "chosen" : ""} disabled={!!sub} title={sub ? "One subscription is supported. Edit the existing one." : undefined}
-          onClick={() => { setAdding(adding === "subscription" ? null : "subscription"); setEditing(false); }}>+ Subscription</button>
+        <button className="primary" aria-expanded={adding === "link"} onClick={() => { setAdding(adding === "link" ? null : "link"); setEditing(false); }}>{adding === "link" ? "Cancel" : "Add server"}</button>
+        {!sub && <button aria-expanded={adding === "subscription"} onClick={() => { setAdding(adding === "subscription" ? null : "subscription"); setEditing(false); }}>{adding === "subscription" ? "Cancel subscription" : "Add subscription"}</button>}
       </div>
-    </div>
+    </header>
     <Err text={subscription.error || servers.error || remove.error} />
     {adding === "link" && <LinkForm onDone={done} />}
     {adding === "subscription" && !sub && <SubscriptionForm current={null} onDone={done} />}
     {editing && sub && <SubscriptionForm key={sub.group + sub.interval_seconds} current={sub} onDone={done} />}
     {sub?.error && <p className="error">Subscription {sub.group}: last refresh failed · {sub.error}</p>}
-    <Table head={["Name", "Source", "Details", "Status", ""]} rows={rows}
-      empty="No servers yet. Add a server link or a subscription." />
+    <Table head={["Name", "Type", "Endpoint or schedule", "Actions"]} rows={rows}
+      empty={subscription.error || servers.error ? "Sources unavailable." : !subscription.data || !servers.data ? "Loading sources…" : "No server sources configured."} />
     {manual.length > 0 && <p className="muted">Single servers form the <code>{servers.data?.group}</code> group. Use it in rules, for example <code>MATCH,{servers.data?.group}</code>.</p>}
     {notice && <p role="status" className="muted">{notice}</p>}
-  </>;
+  </section>;
 }
 
 type Latency = Record<string, number | "testing" | "failed">;
@@ -153,9 +149,9 @@ function latencyTone(v: number | "testing" | "failed" | undefined): "good" | "wa
   return v < 300 ? "good" : v < 800 ? "warn" : "bad";
 }
 
-function LatencyBadge({ value }: { value: number | "testing" | "failed" | undefined }) {
-  if (value === undefined) return null;
-  return <Badge tone={latencyTone(value)}>{value === "testing" ? "…" : value === "failed" ? "timeout" : value + " ms"}</Badge>;
+function Delay({ value }: { value: number | "testing" | "failed" | undefined }) {
+  if (value === undefined) return <>—</>;
+  return <span className={"delay " + latencyTone(value)}>{value === "testing" ? "Testing…" : value === "failed" ? "Failed" : value + " ms"}</span>;
 }
 
 function useLatency() {
@@ -189,58 +185,53 @@ function Groups() {
     e.n += 1; e.rate += c.upRate + c.downRate;
     load.set(node, e);
   }
-  return <>
-    <div className="row split">
-      <div><h3>Groups</h3><p className="muted">Rules send traffic to a group; the group picks a node. Click a node to switch manual groups.</p></div>
-      <button disabled={!single.length} onClick={() => test(single.map(n => n.name))}><Icon name="servers" size={15} />Test all nodes</button>
-    </div>
+  return <section className="server-section" aria-labelledby="groups-title">
+    <header className="server-heading">
+      <h2 id="groups-title">Proxy groups</h2>
+      {single.length > 0 && <button disabled={single.some(n => latency[n.name] === "testing")} onClick={() => test(single.map(n => n.name))}>Test all nodes</button>}
+    </header>
     <Err text={list.error || error} />
-    {groups.length === 0 && <div className="panel muted">No groups yet.</div>}
-    {groups.map(group => (
-      <section className="panel group-card" key={group.name}>
-        <header className="row split">
-          <div className="row">
-            <i className="dot big" style={{ background: colorFor(group.name) }} />
-            <b>{group.name}</b>
-            <Badge tone="info">{GROUP_KIND[group.type] ?? group.type}</Badge>
-            <span className="muted">{nodes(group.all.length)} · using <b>{group.now || "—"}</b></span>
-          </div>
-          <button onClick={() => test(group.all)}>Test {group.all.length > 1 ? "group" : "node"}</button>
+    {!groups.length && <p className="server-empty">{list.error ? "Groups unavailable." : list.data ? "No proxy groups configured." : "Loading groups…"}</p>}
+    {groups.map(group => {
+      const manual = group.type === "Selector";
+      return <section className="proxy-group" key={group.name}>
+        <header className="proxy-heading">
+          <div><h3>{group.name}</h3><span>{GROUP_KIND[group.type]} · {nodes(group.all.length)}</span></div>
+          <button disabled={!group.all.length || group.all.some(name => latency[name] === "testing")} onClick={() => test(group.all)}>Test group</button>
         </header>
-        <div className="nodes">
-          {group.all.map(member => {
-            const used = load.get(member);
-            const selectable = group.type === "Selector";
-            return (
-              <button key={member} className={"node " + (member === group.now ? "chosen " : "") + latencyTone(latency[member])}
-                disabled={!selectable && member !== group.now} aria-pressed={member === group.now}
-                title={selectable ? "Use this node" : "Chosen automatically"}
-                onClick={() => selectable && member !== group.now && api("PUT", "/proxies/" + encodeURIComponent(group.name) + "/selection", { name: member })
-                  .then(list.reload, e => setError(errorText(e)))}>
-                <b>{member}</b>
-                <span className="row">
-                  <LatencyBadge value={latency[member]} />
-                  {used && <small className="muted">{used.n} conn{used.rate > 0 ? " · " + rate(used.rate) : ""}</small>}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </section>
-    ))}
-    <h3><button onClick={() => setShowNodes(!showNodes)}>{showNodes ? "Hide" : "Show"} all nodes ({single.length})</button></h3>
-    {showNodes && <Table head={["Node", "Type", "Connections", "Latency", ""]} rows={single.map(node => [
-      node.name, <Badge>{node.type}</Badge>, load.get(node.name)?.n ?? 0, <LatencyBadge value={latency[node.name]} />,
-      <button onClick={() => test([node.name])}>Test</button>,
-    ])} />}
-  </>;
+        <div className="proxy-columns" aria-hidden="true"><span>Node</span><span>Connections</span><span>Traffic</span><span>Latency</span></div>
+        {group.all.map(member => {
+          const used = load.get(member);
+          const current = group.now === member;
+          return <div key={member} className="proxy-row">
+            <div className="proxy-name">{manual ? <label>
+              <input type="radio" name={"group-" + group.name} checked={current}
+                onChange={() => { setError(null); api("PUT", "/proxies/" + encodeURIComponent(group.name) + "/selection", { name: member })
+                  .then(list.reload, e => setError(errorText(e))); }} />
+              <b>{member}</b>
+            </label> : <><b>{member}</b>{current && <small>Selected</small>}</>}</div>
+            <span><small>Connections</small>{used?.n ?? 0}</span>
+            <span><small>Traffic</small>{rate(used?.rate ?? 0)}</span>
+            <span><small>Latency</small><Delay value={latency[member]} /></span>
+          </div>;
+        })}
+      </section>;
+    })}
+    {single.length > 0 && <div className="node-inventory">
+      <button aria-expanded={showNodes} onClick={() => setShowNodes(!showNodes)}>{showNodes ? "Hide" : "View"} all nodes ({single.length})</button>
+      {showNodes && <Table head={["Node", "Type", "Connections", "Latency", "Actions"]} rows={single.map(node => [
+        node.name, node.type, load.get(node.name)?.n ?? 0, <Delay value={latency[node.name]} />,
+        <button disabled={latency[node.name] === "testing"} onClick={() => test([node.name])}>Test</button>,
+      ])} />}
+    </div>}
+  </section>;
 }
 
 export default function ServersScreen() {
   const [version, setVersion] = useState(0);
-  return <>
-    <Head title="Servers" hint="Where proxy nodes come from and which one each group uses." />
+  return <div className="servers-sheet">
+    <Head title="Servers" />
     <Sources onChange={() => setVersion(v => v + 1)} />
     <Groups key={version} />
-  </>;
+  </div>;
 }

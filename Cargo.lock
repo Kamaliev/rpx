@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "rpc-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "httparse",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "rpc-dns"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "h2",
@@ -647,11 +647,11 @@ dependencies = [
 
 [[package]]
 name = "rpc-intel"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rpc-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "httparse",
@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "rpc-ops"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "rpc-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "socket2",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "rpc-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "rpc-route"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rustc_version"
