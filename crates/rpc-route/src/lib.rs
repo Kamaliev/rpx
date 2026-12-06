@@ -648,7 +648,10 @@ impl Router {
                 .get(index)
                 .map_or_else(String::new, |p| p.to_string()),
             action: self.actions[index].clone(),
-            hits: self.hits.get(index).map_or(0, |h| h.load(Ordering::Relaxed) as u64),
+            hits: self
+                .hits
+                .get(index)
+                .map_or(0, |h| h.load(Ordering::Relaxed) as u64),
         })
     }
 
@@ -1035,9 +1038,10 @@ mod tests {
 
     #[test]
     fn route_counts_hits_per_rule_while_classify_does_not() {
-        let mut router =
-            Router::parse("DOMAIN-SUFFIX,video.test,proxy\nIP-CIDR,10.0.0.0/8,DIRECT\nMATCH,DIRECT")
-                .unwrap();
+        let mut router = Router::parse(
+            "DOMAIN-SUFFIX,video.test,proxy\nIP-CIDR,10.0.0.0/8,DIRECT\nMATCH,DIRECT",
+        )
+        .unwrap();
         router
             .set_device_policies([("tv".to_owned(), "REJECT".to_owned())])
             .unwrap();
@@ -1057,7 +1061,10 @@ mod tests {
         router.route(&video);
         router.route(&other);
         router.route(&tv);
-        assert_eq!(router.classify(&video), (Action::Outbound("proxy".into()), Some(0)));
+        assert_eq!(
+            router.classify(&video),
+            (Action::Outbound("proxy".into()), Some(0))
+        );
         assert_eq!(router.classify(&tv), (Action::Reject, None));
         let summaries = router.summaries();
         assert_eq!(

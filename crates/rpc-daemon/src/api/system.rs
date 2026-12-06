@@ -127,7 +127,12 @@ fn temperature() -> Option<f64> {
     std::fs::read_dir("/sys/class/thermal")
         .ok()?
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("thermal_zone"))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("thermal_zone")
+        })
         .filter_map(|entry| read(&entry.path().join("temp").to_string_lossy()))
         .filter_map(|text| text.trim().parse::<f64>().ok())
         .map(|milli| milli / 1000.0)
@@ -159,9 +164,9 @@ pub(super) fn snapshot() -> Value {
     let fds = std::fs::read_dir("/proc/self/fd")
         .ok()
         .map(|dir| dir.count());
-    let conntrack = number("/proc/sys/net/netfilter/nf_conntrack_count").map(|count| {
-        json!({"count": count, "max": number("/proc/sys/net/netfilter/nf_conntrack_max")})
-    });
+    let conntrack = number("/proc/sys/net/netfilter/nf_conntrack_count").map(
+        |count| json!({"count": count, "max": number("/proc/sys/net/netfilter/nf_conntrack_max")}),
+    );
     json!({
         "hostname": read("/proc/sys/kernel/hostname").map(|name| name.trim().to_owned()),
         "os": std::env::consts::OS,
