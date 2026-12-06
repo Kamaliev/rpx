@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+[ -z "${IPKG_INSTROOT:-}" ] || exit 0
+init=/opt/etc/init.d/S99rpx
+state=/opt/var/run
+mkdir -p "$state" /opt/var/log
+if [ -f "$state/rpx.was-running" ]; then
+  "$init" start
+  rm -f "$state/rpx.was-running"
+elif [ -f "$state/rpx.was-stopped" ]; then
+  rm -f "$state/rpx.was-stopped"
+elif [ "${PKG_UPGRADE:-0}" != 1 ] && [ "$(cat /opt/etc/rpx/rpx.conf)" = '# rpx first-run: LAN dashboard' ]; then
+  "$init" start
+  "$init" access
+fi

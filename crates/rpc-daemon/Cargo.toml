@@ -1,0 +1,23 @@
+[package]
+name = "rpc-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rpx"
+path = "src/main.rs"
+
+[dependencies]
+rpc-net.workspace = true
+rpc-platform.workspace = true
+rpc-dns.workspace = true
+rpc-route.workspace = true
+rpc-proto.workspace = true
+rpc-intel.workspace = true
+rpc-ops = { path = "../rpc-ops" }
+serde_json = "1"
+sha1 = "0.10"
+base64 = "0.22"
+httparse = "1.9"

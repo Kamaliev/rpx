@@ -1,0 +1,12 @@
+#!/bin/sh
+[ -z "${IPKG_INSTROOT:-}" ] || exit 0
+init=/opt/etc/init.d/S99rpx
+if [ -x "$init" ]; then
+  rm -f /opt/var/run/rpx.was-running /opt/var/run/rpx.was-stopped
+  if "$init" status >/dev/null 2>&1; then
+    touch /opt/var/run/rpx.was-running
+  else
+    touch /opt/var/run/rpx.was-stopped
+  fi
+  "$init" stop
+fi

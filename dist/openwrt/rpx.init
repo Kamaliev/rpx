@@ -1,0 +1,54 @@
+#!/bin/sh /etc/rc.common
+# OpenWrt procd service for rpx. Interception rules come from the fw4 include (rpx.nft).
+USE_PROCD=1
+START=95
+STOP=10
+
+BIN=/usr/sbin/rpx
+CONF=/etc/rpx/rpx.conf
+STATE=/var/run/rpx.interception
+MARK=0x5a
+TABLE=90
+PRIORITY=90
+
+remove_policy_routes() {
+  ip -4 rule del priority "$PRIORITY" fwmark "$MARK" lookup "$TABLE" 2>/dev/null || :
+  ip -6 rule del priority "$PRIORITY" fwmark "$MARK" lookup "$TABLE" 2>/dev/null || :
+  ip -4 route del local 0.0.0.0/0 dev lo table "$TABLE" 2>/dev/null || :
+  ip -6 route del local ::/0 dev lo table "$TABLE" 2>/dev/null || :
+}
+
+install_policy_routes() {
+  ip -4 route replace local 0.0.0.0/0 dev lo table "$TABLE" &&
+  ip -6 route replace local ::/0 dev lo table "$TABLE" &&
+  ip -4 rule add priority "$PRIORITY" fwmark "$MARK" lookup "$TABLE" &&
+  ip -6 rule add priority "$PRIORITY" fwmark "$MARK" lookup "$TABLE"
+}
+
+start_service() {
+  "$BIN" check "$CONF" || return 1
+  remove_policy_routes
+  install_policy_routes || { remove_policy_routes; return 1; }
+  rm -f "$STATE"
+  procd_open_instance
+  procd_set_param command "$BIN" serve --config "$CONF" --interception-state "$STATE"
+  procd_set_param respawn 3600 5 5
+  procd_set_param stdout 1
+  procd_set_param stderr 1
+  procd_set_param file "$CONF"
+  procd_close_instance
+}
+
+service_triggers() {
+  procd_add_reload_trigger rpx
+}
+
+reload_service() {
+  "$BIN" check "$CONF" || return 1
+  procd_send_signal rpx
+}
+
+stop_service() {
+  remove_policy_routes
+  rm -f "$STATE"
+}

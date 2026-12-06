@@ -1,0 +1,13 @@
+# fw4 include (nftables): /etc/nftables.d/rpx.nft is loaded inside table inet fw4.
+# Marks LAN traffic to Fake-IP and TPROXYs it to rpx; traffic carrying the daemon's own mark is skipped.
+set rpx_proxy4 { type ipv4_addr; flags timeout; timeout 1h; }
+set rpx_proxy6 { type ipv6_addr; flags timeout; timeout 1h; }
+
+chain rpx_prerouting {
+	type filter hook prerouting priority mangle; policy accept;
+	meta mark 0x40000000 return
+	iifname "br-lan" ip daddr 198.18.0.0/16 meta l4proto tcp meta mark set 0x5a tproxy ip to :12399 accept
+	iifname "br-lan" ip daddr 198.18.0.0/16 meta l4proto udp meta mark set 0x5a tproxy ip to :12346 accept
+	iifname "br-lan" ip daddr @rpx_proxy4 meta l4proto tcp meta mark set 0x5a tproxy ip to :12399 accept
+	iifname "br-lan" ip6 daddr @rpx_proxy6 meta l4proto tcp meta mark set 0x5a tproxy ip6 to :12399 accept
+}

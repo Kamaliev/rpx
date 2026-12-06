@@ -1,0 +1,6 @@
+# test rules for the router
+DOMAIN-SUFFIX,example.com,REJECT
+DOMAIN-KEYWORD,doubleclick,REJECT
+DOMAIN-SUFFIX,yandex.ru,DIRECT
+IP-CIDR,10.0.0.0/8,DIRECT
+MATCH,DIRECT

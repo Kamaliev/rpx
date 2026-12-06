@@ -1,0 +1,7 @@
+#!/bin/sh
+[ -z "${IPKG_INSTROOT:-}" ] || exit 0
+rm -f /opt/var/run/rpx.pid /opt/var/run/rpx.interception /opt/var/run/rpx-first-run.conf
+# opkg sets PKG_UPGRADE while replacing the previous package.
+if [ "${PKG_UPGRADE:-0}" != 1 ] && [ "${1:-}" != upgrade ]; then
+  rm -f /opt/var/run/rpx.was-running /opt/var/run/rpx.was-stopped
+fi

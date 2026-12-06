@@ -1,0 +1,10 @@
+[package]
+name = "rpc-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+socket2.workspace = true

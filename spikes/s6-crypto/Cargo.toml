@@ -1,0 +1,10 @@
+[package]
+name = "s6"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aes-gcm = "0.11.1"
+chacha20poly1305 = "0.11.0"
+sha2 = "0.11.3"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }

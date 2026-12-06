@@ -1,0 +1,20 @@
+[package]
+name = "rpc-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+fuzzing = []
+
+[dependencies]
+rpc-platform.workspace = true
+aes-gcm = "0.10"
+base64 = "0.22"
+hkdf = "0.12"
+hmac = "0.12"
+ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"] }
+rustls = { path = "../../vendor/rustls", default-features = false, features = ["std", "tls12", "ring"] }
+sha2 = "0.10"
+x25519-dalek = "2"

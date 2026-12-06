@@ -1,0 +1,5 @@
+# test: yandex stays direct, ifconfig.me and example.org go through the proxy outbound
+DOMAIN-SUFFIX,yandex.ru,DIRECT
+DOMAIN-SUFFIX,ifconfig.me,proxy
+DOMAIN-SUFFIX,example.org,proxy
+MATCH,DIRECT

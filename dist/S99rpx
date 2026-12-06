@@ -1,0 +1,89 @@
+#!/bin/sh
+# Entware init script: /opt/etc/init.d/S99rpx start|stop|restart|reload|status|access
+BIN=${BIN:-/opt/sbin/rpx}
+CONF=${CONF:-/opt/etc/rpx/rpx.conf}
+RULES=${RULES:-/opt/etc/rpx/rpx-rules.sh}
+PIDFILE=${PIDFILE:-/opt/var/run/rpx.pid}
+INTERCEPTION_STATE=${INTERCEPTION_STATE:-/opt/var/run/rpx.interception}
+LOG=${LOG:-/opt/var/log/rpx.log}
+
+FIRST_RUN=${FIRST_RUN:-/opt/etc/rpx/first-run.sh}
+RUNTIME_CONF=${RUNTIME_CONF:-/opt/var/run/rpx-first-run.conf}
+
+first_run() { [ "$(cat "$CONF")" = '# rpx first-run: LAN dashboard' ]; }
+
+running() { [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
+
+read_state() {
+  [ -r "$INTERCEPTION_STATE" ] &&
+    read -r state_pid backend tcp_port udp_port udp routing_mark < "$INTERCEPTION_STATE" &&
+    [ "$state_pid" = "$(cat "$PIDFILE")" ]
+}
+
+case "$1" in
+start)
+  running && { echo "rpx already running"; exit 0; }
+  export RPX_ROUTING_MARK=${RPX_ROUTING_MARK:-0x40000000}
+  if first_run; then
+    sh "$FIRST_RUN" prepare "$(dirname "$CONF")" "$RUNTIME_CONF" || exit 1
+    CONF=$RUNTIME_CONF
+  fi
+  "$BIN" check "$CONF" || exit 1
+  rm -f "$INTERCEPTION_STATE"
+  set -- serve --config "$CONF" --interception-state "$INTERCEPTION_STATE"
+  if [ "$CONF" != "$RUNTIME_CONF" ] && [ "$(sh "$RULES" probe)" = redirect ]; then
+    set -- "$@" --interception redirect
+  fi
+  "$BIN" "$@" >> "$LOG" 2>&1 &
+  pid=$!
+  echo "$pid" > "$PIDFILE"
+  attempts=0
+  until running && read_state; do
+    if ! running || [ "$attempts" -ge 5 ]; then
+      kill "$pid" 2>/dev/null
+      rm -f "$PIDFILE" "$INTERCEPTION_STATE"
+      echo "rpx failed to initialize, see $LOG" >&2
+      exit 1
+    fi
+    attempts=$((attempts + 1))
+    sleep 1
+  done
+  if { [ "$backend" != admin ] && ! sh "$RULES" up "$backend" "$tcp_port" "$udp_port" "$routing_mark"; } || ! running; then
+    rm -f "$INTERCEPTION_STATE"
+    [ "$backend" = admin ] || sh "$RULES" down
+    kill "$pid" 2>/dev/null
+    rm -f "$PIDFILE"
+    echo "failed to install $backend rules" >&2
+    exit 1
+  fi
+  echo "rpx started" ;;
+access)
+  running && read_state && [ "$backend" = admin ] && first_run || { echo "First-run dashboard is not active" >&2; exit 1; }
+  exec sh "$FIRST_RUN" access "$(dirname "$CONF")" "$RUNTIME_CONF" ;;
+stop)
+  admin_only=false
+  if read_state; then
+    [ "$backend" = admin ] && admin_only=true
+  elif first_run; then
+    admin_only=true
+  fi
+  rm -f "$INTERCEPTION_STATE"
+  "$admin_only" || sh "$RULES" down
+  running && kill "$(cat "$PIDFILE")"
+  rm -f "$PIDFILE"
+  echo "rpx stopped" ;;
+restart) "$0" stop; "$0" start ;;
+reload)
+  running || { echo "rpx not running"; exit 1; }
+  if first_run; then CONF=$RUNTIME_CONF; fi
+  "$BIN" check "$CONF" || exit 1
+  kill -HUP "$(cat "$PIDFILE")" ;;
+status)
+  running || { echo "stopped"; exit 1; }
+  if read_state; then
+    echo "running backend=$backend tcp_port=$tcp_port udp_port=$udp_port udp=$udp routing_mark=${routing_mark:-0x0}"
+  else
+    echo "running"
+  fi ;;
+*) echo "usage: $0 start|stop|restart|reload|status|access"; exit 1 ;;
+esac
