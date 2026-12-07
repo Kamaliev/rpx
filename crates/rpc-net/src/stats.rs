@@ -46,7 +46,7 @@ pub struct ConnectionInfo {
     pub destination: String,
     pub host: Option<String>,
     pub identity: Identity,
-    pub chain: Vec<String>,
+    chain: Arc<Mutex<Vec<String>>>,
     pub meter: Arc<Meter>,
     closer: Mutex<Option<TcpStream>>,
     /// Set by `close()`; connections without a TCP stream (UDP) poll it through their `Registration`.
@@ -54,6 +54,10 @@ pub struct ConnectionInfo {
 }
 
 impl ConnectionInfo {
+    pub fn chain(&self) -> Vec<String> {
+        self.chain.lock().unwrap().clone()
+    }
+
     pub fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
         if let Some(stream) = self.closer.lock().unwrap().as_ref() {
@@ -69,6 +73,7 @@ pub struct Registration {
     source: Option<SocketAddr>,
     host: Option<String>,
     proxy_target: Option<(u16, Instant)>,
+    started: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -110,6 +115,29 @@ pub struct Event<'a> {
 type Observer = Box<dyn Fn(&Event<'_>) + Send + Sync>;
 static OBSERVER: OnceLock<Observer> = OnceLock::new();
 
+type TrafficObserver = Box<dyn Fn(&[String], bool, u64, std::time::Duration) + Send + Sync>;
+static TRAFFIC_OBSERVER: OnceLock<TrafficObserver> = OnceLock::new();
+
+pub fn set_traffic_observer(
+    observer: impl Fn(&[String], bool, u64, std::time::Duration) + Send + Sync + 'static,
+) {
+    let _ = TRAFFIC_OBSERVER.set(Box::new(observer));
+}
+
+fn notify_traffic(info: &ConnectionInfo, finished: bool, elapsed: std::time::Duration) {
+    let chain = info.chain.lock().unwrap();
+    if chain.len() >= 2
+        && let Some(observer) = TRAFFIC_OBSERVER.get()
+    {
+        observer(
+            &chain,
+            finished,
+            info.meter.up() + info.meter.down(),
+            elapsed,
+        );
+    }
+}
+
 /// Installs the single connection observer (used by learning). Without one, the hook costs a load.
 pub fn set_observer(observer: impl Fn(&Event<'_>) + Send + Sync + 'static) -> bool {
     OBSERVER.set(Box::new(observer)).is_ok()
@@ -136,10 +164,13 @@ impl Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         let mut state = registry().state.lock().unwrap();
-        state.live.remove(&self.id);
+        let info = state.live.remove(&self.id);
         state.closed_up += self.meter.up();
         state.closed_down += self.meter.down();
         drop(state);
+        if let Some(info) = info {
+            notify_traffic(&info, true, self.started.elapsed());
+        }
         if self.meter.down() > 0
             && let Some((port, started)) = self.proxy_target
         {
@@ -228,6 +259,15 @@ pub(crate) fn register_observed(
     client: Option<&TcpStream>,
     proxy_target: Option<(u16, Instant)>,
 ) -> Registration {
+    register_with_chain(descriptor, client, proxy_target, None)
+}
+
+pub(crate) fn register_with_chain(
+    descriptor: Descriptor,
+    client: Option<&TcpStream>,
+    proxy_target: Option<(u16, Instant)>,
+    chain: Option<Arc<Mutex<Vec<String>>>>,
+) -> Registration {
     let registry = registry();
     let id = registry.next.add(1) + 1;
     let meter = Arc::new(Meter::default());
@@ -240,13 +280,14 @@ pub(crate) fn register_observed(
         destination: descriptor.destination,
         host: descriptor.identity.host.clone(),
         identity: descriptor.identity,
-        chain: descriptor.chain,
+        chain: chain.unwrap_or_else(|| Arc::new(Mutex::new(descriptor.chain))),
         meter: meter.clone(),
         closer: Mutex::new(client.and_then(|stream| stream.try_clone().ok())),
         closed: closed.clone(),
     });
     let (source, host) = (info.source, info.host.clone());
-    registry.state.lock().unwrap().live.insert(id, info);
+    registry.state.lock().unwrap().live.insert(id, info.clone());
+    notify_traffic(&info, false, std::time::Duration::ZERO);
     notify(source, host.as_deref(), 0, false);
     Registration {
         meter,
@@ -255,6 +296,7 @@ pub(crate) fn register_observed(
         source,
         host,
         proxy_target,
+        started: Instant::now(),
     }
 }
 

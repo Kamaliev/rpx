@@ -4,6 +4,25 @@ use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::Duration;
 
+pub mod strict;
+
+#[cfg(target_os = "linux")]
+pub fn try_lock_inherited_fd(fd: std::os::fd::RawFd) -> io::Result<bool> {
+    // The calling shell keeps its copy of this open file description. The
+    // lock therefore outlives this helper and is released when the shell closes it.
+    loop {
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::WouldBlock => return Ok(false),
+            io::ErrorKind::Interrupted => continue,
+            _ => return Err(error),
+        }
+    }
+}
+
 pub fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
     #[cfg(target_os = "linux")]
     {
@@ -161,6 +180,27 @@ pub fn dns_listeners(
     let tcp = bind(Type::STREAM, udp.local_addr()?)?;
     tcp.listen(32)?;
     Ok((udp, tcp.into()))
+}
+
+pub fn proxy_listener(
+    address: impl std::net::ToSocketAddrs,
+    interface: Option<&str>,
+) -> io::Result<TcpListener> {
+    #[cfg(not(target_os = "linux"))]
+    if interface.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "interface-bound proxy listeners require Linux",
+        ));
+    }
+    let mut failure = io::ErrorKind::AddrNotAvailable.into();
+    for address in address.to_socket_addrs()? {
+        match admin_listener(address, interface) {
+            Ok(listener) => return Ok(listener),
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
 }
 
 pub fn admin_listener(address: SocketAddr, interface: Option<&str>) -> io::Result<TcpListener> {
@@ -364,10 +404,21 @@ pub use linux::Pipe;
 /// Listener for TPROXY-redirected TCP. `IP_TRANSPARENT` is Linux-only.
 #[cfg(target_os = "linux")]
 pub fn tproxy_listener(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+    tproxy_listener_on(addr, None)
+}
+
+#[cfg(target_os = "linux")]
+fn tproxy_listener_on(
+    addr: SocketAddr,
+    interface: Option<&str>,
+) -> io::Result<std::net::TcpListener> {
     use socket2::{Domain, Socket, Type};
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
     linux::set_ip_transparent(&sock, addr)?;
     sock.set_reuse_address(true)?;
+    if let Some(interface) = interface {
+        sock.bind_device(Some(interface.as_bytes()))?;
+    }
     sock.bind(&addr.into())?;
     sock.listen(128)?;
     Ok(sock.into())
@@ -379,8 +430,17 @@ pub fn intercept_listener(
     addr: SocketAddr,
     prefer_redirect: bool,
 ) -> io::Result<(std::net::TcpListener, TcpIntercept)> {
+    intercept_listener_on(addr, prefer_redirect, None)
+}
+
+#[cfg(target_os = "linux")]
+pub fn intercept_listener_on(
+    addr: SocketAddr,
+    prefer_redirect: bool,
+    interface: Option<&str>,
+) -> io::Result<(std::net::TcpListener, TcpIntercept)> {
     if !prefer_redirect {
-        match tproxy_listener(addr) {
+        match tproxy_listener_on(addr, interface) {
             Ok(listener) => return Ok((listener, TcpIntercept::Tproxy)),
             Err(e)
                 if matches!(
@@ -393,7 +453,7 @@ pub fn intercept_listener(
             Err(e) => return Err(e),
         }
     }
-    std::net::TcpListener::bind(addr).map(|listener| (listener, TcpIntercept::Redirect))
+    proxy_listener(addr, interface).map(|listener| (listener, TcpIntercept::Redirect))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -405,6 +465,15 @@ pub fn intercept_listener(
         io::ErrorKind::Unsupported,
         "transparent interception is Linux-only",
     ))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn intercept_listener_on(
+    addr: SocketAddr,
+    prefer_redirect: bool,
+    _: Option<&str>,
+) -> io::Result<(TcpListener, TcpIntercept)> {
+    intercept_listener(addr, prefer_redirect)
 }
 
 /// Raises the soft open-file limit to the hard limit (the default 1024 caps a splice relay near 110

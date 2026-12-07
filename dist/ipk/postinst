@@ -1,15 +1,21 @@
 #!/bin/sh
 set -eu
 [ -z "${IPKG_INSTROOT:-}" ] || exit 0
+umask 077
 init=/opt/etc/init.d/S99rpx
 state=/opt/var/run
-mkdir -p "$state" /opt/var/log
+mkdir -p "$state" /opt/var/log /opt/var/lib/rpx
+chmod 700 /opt/var/lib/rpx
+
 if [ -f "$state/rpx.was-running" ]; then
   "$init" start
   rm -f "$state/rpx.was-running"
 elif [ -f "$state/rpx.was-stopped" ]; then
+  # Reinstall the stopped guard with the newly packaged rules, never autostart.
+  "$init" stop
   rm -f "$state/rpx.was-stopped"
-elif [ "${PKG_UPGRADE:-0}" != 1 ] && [ "$(cat /opt/etc/rpx/rpx.conf)" = '# rpx first-run: LAN dashboard' ]; then
+elif [ "${PKG_UPGRADE:-0}" != 1 ] && [ -f /opt/etc/rpx/rpx.conf ] &&
+  [ "$(cat /opt/etc/rpx/rpx.conf)" = '# rpx first-run: LAN dashboard' ]; then
   "$init" start
   "$init" access
 fi

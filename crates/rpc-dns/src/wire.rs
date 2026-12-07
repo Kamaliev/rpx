@@ -113,7 +113,7 @@ pub(crate) fn truncated(
     r
 }
 
-pub(crate) fn response_matches(req: &[u8], q: &Question, r: &[u8]) -> bool {
+pub fn response_matches(req: &[u8], q: &Question, r: &[u8]) -> bool {
     r.len() >= 12
         && r[..2] == req[..2]
         && r[2] & 0xf8 == 0x80
@@ -280,7 +280,7 @@ pub(crate) fn append_edns(reply: &mut Vec<u8>, request: Option<Edns>, extended_c
     }
 }
 
-pub(crate) fn complete_response(packet: &[u8], q: &Question, with_edns: bool) -> bool {
+pub fn complete_response(packet: &[u8], q: &Question, with_edns: bool) -> bool {
     let mut records = Records::new(packet, q.end);
     let mut has_opt = false;
     loop {
@@ -369,7 +369,7 @@ pub(crate) fn cache_ttls(packet: &[u8], q: &Question) -> Option<(u32, Vec<(usize
     Some((ttls.iter().map(|&(_, ttl)| ttl).min()?, ttls))
 }
 
-pub(crate) fn build_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
+pub fn build_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     let mut p = vec![
         (id >> 8) as u8,
         id as u8,
@@ -394,7 +394,7 @@ pub(crate) fn build_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     p
 }
 
-pub(crate) fn bootstrap_ips(packet: &[u8], q: &Question) -> Option<(Vec<std::net::IpAddr>, u32)> {
+pub fn bootstrap_ips(packet: &[u8], q: &Question) -> Option<(Vec<std::net::IpAddr>, u32)> {
     if packet[3] & 15 != 0 {
         return None;
     }

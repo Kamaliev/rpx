@@ -1,12 +1,34 @@
 #!/bin/sh
+# Stop before replacement/removal. Only actual removal may uninstall protection.
 [ -z "${IPKG_INSTROOT:-}" ] || exit 0
+set -f
+umask 077
 init=/opt/etc/init.d/S99rpx
-if [ -x "$init" ]; then
-  rm -f /opt/var/run/rpx.was-running /opt/var/run/rpx.was-stopped
-  if "$init" status >/dev/null 2>&1; then
-    touch /opt/var/run/rpx.was-running
-  else
-    touch /opt/var/run/rpx.was-stopped
-  fi
-  "$init" stop
+rules=${RULES:-/opt/etc/rpx/rpx-rules.sh}
+state=/opt/var/run
+upgrade=0
+if [ "${1:-}" = upgrade ] || [ "${PKG_UPGRADE:-0}" = 1 ]; then
+  upgrade=1
 fi
+rm -f "$state/rpx.was-running" "$state/rpx.was-stopped"
+
+if [ "$upgrade" = 1 ]; then
+  if [ -x "$init" ]; then
+    if "$init" status >/dev/null 2>&1; then
+      : > "$state/rpx.was-running"
+    else
+      : > "$state/rpx.was-stopped"
+    fi
+    # A failed guard repair is an explicit failed upgrade, not a silent open.
+    "$init" stop || exit 1
+  fi
+  exit 0
+fi
+
+# Maintainer-script removal: stop intentional supervision first so no old
+# supervisor can reinstall protection after the one deliberate uninstall.
+[ ! -x "$init" ] || "$init" stop || :
+if [ -f "$rules" ]; then
+  sh "$rules" uninstall || exit 1
+fi
+exit 0

@@ -13,6 +13,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+mod yaml;
+
 const LIMIT: usize = 1 << 20;
 const MAX_NODES: usize = 256;
 
@@ -92,8 +94,21 @@ impl Subscription {
             .map_err(|_| "invalid text encoding")?
             .trim()
             .trim_start_matches('\u{feff}');
+        let looks_yaml = |text: &str| {
+            let first = text
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with('#'));
+            first.is_some_and(|line| {
+                line.starts_with(['{', '%'])
+                    || line == "---"
+                    || line
+                        .split_once(':')
+                        .is_some_and(|(_, rest)| !rest.starts_with("//"))
+            })
+        };
         let decoded;
-        let list = if text.contains("://") {
+        let list = if looks_yaml(text) || text.contains("://") {
             text
         } else {
             let compact: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
@@ -106,8 +121,17 @@ impl Subscription {
             .iter()
             .find_map(|e| e.decode(&compact).ok())
             .ok_or("invalid Base64 subscription")?;
-            std::str::from_utf8(&decoded).map_err(|_| "invalid decoded text")?
+            std::str::from_utf8(&decoded)
+                .map_err(|_| "invalid decoded text")?
+                .trim()
         };
+        if looks_yaml(list) {
+            return Ok(Layer {
+                group: self.group.clone(),
+                kind: ProxyGroupKind::UrlTest,
+                nodes: yaml::nodes(&self.group, list)?,
+            });
+        }
         let mut nodes = vec![];
         let mut seen = std::collections::HashSet::new();
         for (i, line) in list.lines().enumerate() {
@@ -263,6 +287,7 @@ pub fn saved(path: &Path) -> Result<Option<Subscription>, String> {
     Ok(Some(sub))
 }
 
+#[derive(Clone)]
 struct State {
     sub: Option<Subscription>,
     sub_layer: Option<Layer>,
@@ -270,6 +295,86 @@ struct State {
     next: Instant,
     digest: Option<[u8; 20]>,
     error: Option<String>,
+    last_success: Option<u64>,
+}
+
+fn initial_state(
+    base: &Outbounds,
+    sub: Option<Subscription>,
+    token: Option<&Path>,
+) -> Result<(State, Outbounds), String> {
+    let servers = token.map(servers_path);
+    let mut last_success = None;
+    let manual = servers.as_deref().map(load_manual).unwrap_or_default();
+    let mut sub_layer = None;
+    let mut digest = None;
+    let mut error = None;
+    if let Some(sub) = &sub
+        && let Ok(file) = File::open(&sub.cache)
+    {
+        match read_bounded(file)
+            .and_then(|bytes| Ok((sub.layer(&bytes)?, Sha1::digest(&bytes).into())))
+        {
+            Ok((layer, hash)) => {
+                sub_layer = Some(layer);
+                digest = Some(hash);
+                last_success = file_time(&sub.cache);
+            }
+            Err(e) => {
+                let message = format!("Ignored invalid subscription cache: {e}");
+                eprintln!("subscription {}: {message}", sub.group);
+                error = Some(message);
+            }
+        }
+    }
+    let mut state = State {
+        sub,
+        sub_layer,
+        manual,
+        next: Instant::now(),
+        digest,
+        error,
+        last_success,
+    };
+    let initial = match compose(base, None, &state) {
+        Ok(snapshot) => snapshot,
+        Err(error) if state.sub_layer.is_some() => {
+            let message = format!("Ignored invalid subscription cache: {error}");
+            eprintln!("{message}");
+            state.error = Some(message);
+            state.sub_layer = None;
+            state.digest = None;
+            state.last_success = None;
+            compose(base, None, &state)?
+        }
+        Err(error) => return Err(error),
+    };
+    Ok((state, initial))
+}
+
+fn file_time(path: &Path) -> Option<u64> {
+    path.metadata()
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|time| time.as_secs())
+}
+
+fn unix_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn inspect(
+    base: &Outbounds,
+    sub: Option<Subscription>,
+    token: Option<&Path>,
+) -> Result<Outbounds, String> {
+    initial_state(base, sub, token).map(|(_, snapshot)| snapshot)
 }
 
 pub struct Manager {
@@ -280,6 +385,7 @@ pub struct Manager {
     state: Mutex<State>,
     wake: Condvar,
     refresh: Mutex<()>,
+    router: rpc_route::Live,
 }
 
 impl Manager {
@@ -288,46 +394,19 @@ impl Manager {
         base: &mut Outbounds,
         sub: Option<Subscription>,
         token: Option<&Path>,
+        router: rpc_route::Live,
     ) -> Result<Arc<Self>, String> {
-        let servers = token.map(servers_path);
-        let manual = servers.as_deref().map(load_manual).unwrap_or_default();
-        let mut sub_layer = None;
-        let mut digest = None;
-        if let Some(sub) = &sub
-            && let Ok(file) = File::open(&sub.cache)
-        {
-            match read_bounded(file)
-                .and_then(|bytes| Ok((sub.layer(&bytes)?, Sha1::digest(&bytes).into())))
-            {
-                Ok((layer, hash)) => {
-                    sub_layer = Some(layer);
-                    digest = Some(hash);
-                }
-                Err(e) => eprintln!("subscription {}: ignored invalid cache ({e})", sub.group),
-            }
-        }
-        let mut state = State {
-            sub,
-            sub_layer,
-            manual,
-            next: Instant::now(),
-            digest,
-            error: None,
-        };
-        let initial = compose(base, None, &state).unwrap_or_else(|e| {
-            eprintln!("subscription: ignored cached nodes ({e})");
-            state.sub_layer = None;
-            state.digest = None;
-            compose(base, None, &state).unwrap_or_else(|_| base.clone())
-        });
+        let (state, initial) = initial_state(base, sub, token)?;
+        router.validate_outbounds(|name| initial.contains(name))?;
         let manager = Arc::new(Self {
             base: base.clone(),
             live: Arc::new(RwLock::new(initial)),
             path: token.map(settings_path),
-            servers,
+            servers: token.map(servers_path),
             state: Mutex::new(state),
             wake: Condvar::new(),
             refresh: Mutex::new(()),
+            router,
         });
         base.live = Some(manager.live.clone());
         let worker = manager.clone();
@@ -363,6 +442,9 @@ impl Manager {
             if let Err(error) = &result {
                 eprintln!("subscription {}: {error}", sub.group);
             }
+            if result.is_ok() {
+                state.last_success = Some(unix_time());
+            }
             state.error = result.err();
             state.next = Instant::now() + sub.interval;
         }
@@ -381,29 +463,39 @@ impl Manager {
         Ok(Some((sub.layer(&bytes)?, hash, bytes)))
     }
 
-    /// Swaps in a new subscription layer. The cache is written only once the layer composes.
     fn publish(&self, state: &mut State, update: Option<Update>) -> Result<(), String> {
         let Some((layer, hash, bytes)) = update else {
             return Ok(());
         };
-        let previous = state.sub_layer.replace(layer);
-        let snapshot = match self.compose(state) {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                state.sub_layer = previous;
-                return Err(e);
-            }
-        };
-        if let Some(sub) = &state.sub {
+        let mut next = state.clone();
+        next.sub_layer = Some(layer);
+        next.digest = Some(hash);
+        let snapshot = self.compose(&next)?;
+        if let Some(sub) = &next.sub {
             save(&sub.cache, &bytes)?;
         }
         *self.live.write().unwrap() = snapshot;
-        state.digest = Some(hash);
+        *state = next;
         Ok(())
     }
 
     fn compose(&self, state: &State) -> Result<Outbounds, String> {
-        compose(&self.base, Some(&self.live.read().unwrap()), state)
+        let snapshot = compose(&self.base, Some(&self.live.read().unwrap()), state)?;
+        self.router
+            .validate_outbounds(|name| snapshot.contains(name))?;
+        Ok(snapshot)
+    }
+
+    pub fn replace_router_persisted(
+        &self,
+        router: rpc_route::Router,
+        persist: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _guard = self.refresh.lock().unwrap();
+        crate::config::check_outbounds(&router, &self.live.read().unwrap())?;
+        persist()?;
+        self.router.set(router);
+        Ok(())
     }
 
     pub fn configure(&self, input: &Value) -> Result<(), (u16, String)> {
@@ -463,18 +555,30 @@ impl Manager {
             self.download(&sub, digest).map_err(|e| (422, e))?
         };
         let mut state = self.state.lock().unwrap();
-        let previous = state.sub.replace(sub.clone());
-        if let Err(e) = self.publish(&mut state, update) {
-            state.sub = previous;
-            return Err((422, e));
-        }
+        let mut next = state.clone();
+        next.sub = Some(sub.clone());
+        let snapshot = if let Some((layer, hash, bytes)) = update {
+            next.sub_layer = Some(layer);
+            next.digest = Some(hash);
+            let snapshot = self.compose(&next).map_err(|error| (422, error))?;
+            save(&sub.cache, &bytes).map_err(|error| (500, error))?;
+            Some(snapshot)
+        } else {
+            None
+        };
         if !interval_only {
-            state.error = None;
+            next.error = None;
+            next.last_success = Some(unix_time());
         }
-        state.next = Instant::now() + sub.interval;
+        next.next = Instant::now() + sub.interval;
+        save(path, line.as_bytes())
+            .map_err(|_| (500, "Cannot save subscription settings".into()))?;
+        if let Some(snapshot) = snapshot {
+            *self.live.write().unwrap() = snapshot;
+        }
+        *state = next;
         self.wake.notify_one();
-        drop(state);
-        save(path, line.as_bytes()).map_err(|_| (500, "Cannot save subscription settings".into()))
+        Ok(())
     }
 
     /// Forgets a dashboard-saved subscription. Subscriptions from rpx.conf stay in place.
@@ -494,23 +598,19 @@ impl Manager {
         if !path.exists() {
             return Err((409, "This subscription is defined in rpx.conf".into()));
         }
-        let previous = (state.sub_layer.take(), state.digest.take());
-        state.sub = None;
-        let snapshot = self.compose(&state);
-        let removed = std::fs::remove_file(path);
-        match (snapshot, removed) {
-            (Ok(snapshot), Ok(())) => {
-                let _ = std::fs::remove_file(&sub.cache);
-                *self.live.write().unwrap() = snapshot;
-                state.error = None;
-                Ok(())
-            }
-            _ => {
-                state.sub = Some(sub);
-                (state.sub_layer, state.digest) = previous;
-                Err((500, "Cannot remove subscription settings".into()))
-            }
-        }
+        let mut next = state.clone();
+        next.sub = None;
+        next.sub_layer = None;
+        next.digest = None;
+        next.last_success = None;
+        next.error = None;
+        let snapshot = self.compose(&next).map_err(|error| (409, error))?;
+        std::fs::remove_file(path)
+            .map_err(|_| (500, "Cannot remove subscription settings".into()))?;
+        let _ = std::fs::remove_file(&sub.cache);
+        *self.live.write().unwrap() = snapshot;
+        *state = next;
+        Ok(())
     }
 
     pub fn status(&self) -> Value {
@@ -521,6 +621,7 @@ impl Manager {
         let live = self.live.read().unwrap();
         json!({"configured":true,"group":sub.group,"interval_seconds":sub.interval.as_secs(),
             "nodes": live.groups.get(&sub.group).map_or(0, |g|g.members().len()),"error":state.error,
+            "last_success": state.last_success,
             "removable": self.path.as_ref().is_some_and(|p| p.exists())})
     }
 
@@ -628,6 +729,16 @@ fn compose(
             .collect(),
     });
     let mut snapshot = base.clone();
+    if let Some(current) = current {
+        for (name, group) in Arc::make_mut(&mut snapshot.groups) {
+            if let Some(active) = current.groups.get(name)
+                && active.kind() == group.kind()
+                && active.members() == group.members()
+            {
+                *group = active.clone();
+            }
+        }
+    }
     for layer in manual.iter().chain(state.sub_layer.as_ref()) {
         let named = Arc::make_mut(&mut snapshot.named);
         for (name, node) in &layer.nodes {
@@ -636,13 +747,30 @@ fn compose(
             }
         }
         let members: Vec<String> = layer.nodes.iter().map(|(n, _)| n.clone()).collect();
-        let group = current
+        let old = current
             .and_then(|c| c.groups.get(&layer.group))
-            .filter(|g| g.kind() == layer.kind && g.members() == members.as_slice())
+            .filter(|g| g.kind() == layer.kind);
+        let group = old
+            .filter(|g| g.members() == members.as_slice())
             .cloned()
-            .unwrap_or_else(|| Arc::new(ProxyGroup::new(layer.kind, members)));
+            .unwrap_or_else(|| {
+                let group = ProxyGroup::new(layer.kind, members);
+                if let Some(old) = old.filter(|_| layer.kind == ProxyGroupKind::Select) {
+                    let _ = group.select(&old.selected());
+                }
+                Arc::new(group)
+            });
         Arc::make_mut(&mut snapshot.groups).insert(layer.group.clone(), group);
     }
+    if state.sub.is_none()
+        && let Some(base_group) = base
+            .groups
+            .iter()
+            .find(|(name, group)| group.members().is_empty() && name.as_str() != MANUAL_GROUP)
+    {
+        Arc::make_mut(&mut snapshot.groups).remove(base_group.0);
+    }
+    snapshot.validate_groups()?;
     Ok(snapshot)
 }
 
@@ -773,13 +901,46 @@ mod tests {
     }
 
     #[test]
+    fn yaml_node_ids_survive_endpoint_changes_and_invalid_fields_are_redacted() {
+        let first = sub()
+            .layer(
+                b"proxies:
+  - {name: main, type: socks5, server: 127.0.0.1, port: 1080}
+",
+            )
+            .unwrap();
+        let second = sub()
+            .layer(b"proxies: [{name: main, type: socks5, server: '2001:db8::1', port: 8888}]")
+            .unwrap();
+        assert_eq!(names(&first), names(&second));
+        let bad = sub().layer(b"proxies: [{name: main, type: socks5, server: localhost, port: 1080, password: SECRET, extra: SECRET}]");
+        let Err(error) = bad else {
+            panic!("invalid YAML node was accepted")
+        };
+        assert!(!error.contains("SECRET"));
+        assert!(
+            sub()
+                .layer(
+                    b"proxies: [{name: a, name: b, type: socks5, server: localhost, port: 1080}]"
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
     fn manual_servers_persist_and_coexist_with_subscription() {
         let dir = std::env::temp_dir().join(format!("rpx-manual-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let token = dir.join("admin.token");
         let mut base = Outbounds::default();
-        let manager = Manager::start(&mut base, None, Some(&token)).unwrap();
+        let manager = Manager::start(
+            &mut base,
+            None,
+            Some(&token),
+            rpc_route::Live::new(rpc_route::Router::default()),
+        )
+        .unwrap();
         let add = |body: Value| manager.add_server(&body);
         let first = add(json!({"link": format!("{VLESS}#Home NL")})).unwrap();
         assert_eq!(first["type"], "vless");
@@ -822,7 +983,13 @@ mod tests {
 
         manager.remove_server(&second).unwrap();
         assert_eq!(manager.remove_server(&second).unwrap_err().0, 404);
-        let restarted = Manager::start(&mut Outbounds::default(), None, Some(&token)).unwrap();
+        let restarted = Manager::start(
+            &mut Outbounds::default(),
+            None,
+            Some(&token),
+            rpc_route::Live::new(rpc_route::Router::default()),
+        )
+        .unwrap();
         assert_eq!(restarted.servers()["servers"].as_array().unwrap().len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }

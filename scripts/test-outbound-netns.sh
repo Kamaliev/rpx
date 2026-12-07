@@ -5,10 +5,13 @@ set -eu
 
 dist=$1
 export BIN=/rpx CONF=/tmp/rpx.conf RULES="$dist/rpx-rules.sh"
+export SUPERVISOR="$dist/rpx-supervise.sh"
+export LOCK_HELPER="$dist/rpx-lock.sh"
 export PIDFILE=/tmp/rpx.pid INTERCEPTION_STATE=/tmp/rpx.interception LOG=/tmp/rpx.log
 export LAN_IF=lan FAKE_NET=0.0.0.0/0
+export POLICY_SRCS=192.0.2.2/32 ALLOW_REDIRECT=1 DNS_REDIRECT=0
 export RPX_ROUTING_MARK=0x40000000
-trap 'iptables -t nat -D OUTPUT ! -o lo -p tcp -j RPX_REDIRECT 2>/dev/null || true; sh "$dist/S99rpx" stop >/dev/null' EXIT
+trap 'iptables -t nat -D OUTPUT ! -o lo -p tcp -j RPX_REDIRECT 2>/dev/null || true; sh "$dist/S99rpx" stop >/dev/null 2>&1 || true' EXIT
 
 ip netns add client
 ip netns add upstream
@@ -46,7 +49,7 @@ outbound anonymous outbound-link
 CONFIG
 printf '%s\n' socks5h://198.51.100.2:1082 > /tmp/outbound-link
 
-ip netns exec upstream python - <<'PY' &
+ip netns exec upstream python - <<'PY' > /tmp/outbound-upstream.log 2>&1 &
 import socket
 import socketserver
 import threading
@@ -96,6 +99,7 @@ Path("/tmp/outbound-ready").touch()
 PY
 
 sh "$dist/S99rpx" start
+sh "$dist/S99rpx" status | grep 'state=degraded reason=redirect-tcp-only backend=redirect udp=unavailable'
 sh "$dist/S99rpx" status | grep 'routing_mark=0x40000000'
 # Capture every outgoing TCP flow routed off loopback. The production chain's first rule
 # is the mark exemption, so an unmarked new socket from rpx would be redirected again.

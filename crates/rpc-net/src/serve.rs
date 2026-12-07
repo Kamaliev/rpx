@@ -32,6 +32,9 @@ pub enum NamedOutbound {
 pub struct Outbounds {
     pub live: Option<Arc<std::sync::RwLock<Outbounds>>>,
     pub named: Arc<HashMap<String, NamedOutbound>>,
+    pub node_ids: Arc<crate::node::NodeBindings>,
+    pub egress: crate::egress::SharedEgressGuards,
+    pub strict_dns_server: Option<SocketAddr>,
     pub groups: Arc<HashMap<String, Arc<ProxyGroup>>>,
     pub routing_mark: u32,
     pub health_url: Arc<String>,
@@ -44,6 +47,13 @@ pub enum ProxyGroupKind {
     Select,
     UrlTest,
     Fallback,
+    Throughput,
+    LeastLoaded,
+    Weighted,
+    StickyDevice,
+    StickyService,
+    ConsistentHash,
+    Adaptive,
 }
 
 pub struct ProxyGroup {
@@ -58,18 +68,26 @@ struct ProxyGroupState {
     samples: Vec<Option<Duration>>,
     failed: Vec<bool>,
     checked_at: Option<Instant>,
+    telemetry: Vec<crate::selector::Sample>,
+    switched_at: Option<Instant>,
+    sequence: u64,
+    weights: Vec<u16>,
 }
 
 impl ProxyGroup {
     pub fn new(kind: ProxyGroupKind, members: Vec<String>) -> Self {
         let samples = vec![None; members.len()];
         let failed = vec![false; members.len()];
+        let telemetry = vec![crate::selector::Sample::default(); members.len()];
+        let weights = vec![1; members.len()];
         Self {
             kind,
             members,
             state: Mutex::new(ProxyGroupState {
                 samples,
                 failed,
+                telemetry,
+                weights,
                 ..ProxyGroupState::default()
             }),
         }
@@ -97,14 +115,18 @@ impl ProxyGroup {
     }
 
     pub fn selected(&self) -> String {
-        self.ordered_members()
+        self.ordered_members_with_advance(false)
             .into_iter()
             .next()
             .unwrap_or_default()
     }
 
     fn ordered_members(&self) -> Vec<String> {
-        let state = self.state.lock().unwrap();
+        self.ordered_members_with_advance(true)
+    }
+
+    fn ordered_members_with_advance(&self, advance: bool) -> Vec<String> {
+        let mut state = self.state.lock().unwrap();
         match self.kind {
             ProxyGroupKind::Select => self
                 .members
@@ -127,7 +149,114 @@ impl ProxyGroup {
                 });
                 order.into_iter().map(|(_, member)| member).collect()
             }
+            _ => {
+                let now = Instant::now();
+                let mut order: Vec<_> = (0..self.members.len()).collect();
+                order.sort_by(|&a, &b| {
+                    let a = state.telemetry.get(a).copied().unwrap_or_default();
+                    let b = state.telemetry.get(b).copied().unwrap_or_default();
+                    let score = |sample: crate::selector::Sample| match self.kind {
+                        ProxyGroupKind::Throughput => {
+                            if sample.available(now) {
+                                -sample.throughput_bps
+                            } else {
+                                f64::INFINITY
+                            }
+                        }
+                        ProxyGroupKind::LeastLoaded => {
+                            if sample.available(now) {
+                                f64::from(sample.active)
+                            } else {
+                                f64::INFINITY
+                            }
+                        }
+                        _ => sample.score(now),
+                    };
+                    score(a).total_cmp(&score(b))
+                });
+                order.retain(|&index| state.telemetry[index].available(now));
+                if self.kind == ProxyGroupKind::Adaptive
+                    && let Some(&candidate) = order.first()
+                {
+                    let current = state.selected;
+                    let switch = !order.contains(&current)
+                        || (state.switched_at.is_none_or(|last| {
+                            now.saturating_duration_since(last) >= Duration::from_secs(15)
+                        }) && state.telemetry[candidate].score(now)
+                            < state.telemetry[current].score(now) * 0.8);
+                    if switch && advance {
+                        state.selected = candidate;
+                        state.switched_at = Some(now);
+                    }
+                    if let Some(position) = order.iter().position(|&index| index == state.selected)
+                    {
+                        order.swap(0, position);
+                    }
+                }
+                if self.kind == ProxyGroupKind::Weighted && !order.is_empty() {
+                    let total: u64 = order
+                        .iter()
+                        .map(|&index| u64::from(state.weights[index]))
+                        .sum();
+                    let mut pick = state.sequence % total;
+                    if advance {
+                        state.sequence = state.sequence.wrapping_add(1);
+                    }
+                    let mut selected = 0;
+                    for (position, &index) in order.iter().enumerate() {
+                        let weight = u64::from(state.weights[index]);
+                        if pick < weight {
+                            selected = position;
+                            break;
+                        }
+                        pick -= weight;
+                    }
+                    order.swap(0, selected);
+                }
+                order
+                    .into_iter()
+                    .map(|index| self.members[index].clone())
+                    .collect()
+            }
         }
+    }
+
+    fn ordered_for_flow(&self, flow: Option<(&str, &str)>, advance: bool) -> Vec<String> {
+        let mut members = if advance {
+            self.ordered_members()
+        } else {
+            self.ordered_members_with_advance(false)
+        };
+        if matches!(
+            self.kind,
+            ProxyGroupKind::StickyDevice
+                | ProxyGroupKind::StickyService
+                | ProxyGroupKind::ConsistentHash
+        ) {
+            let (device, service) = flow.unwrap_or(("", ""));
+            let key = if self.kind == ProxyGroupKind::StickyDevice {
+                device
+            } else {
+                service
+            };
+            members.sort_by_key(|member| {
+                std::cmp::Reverse(crate::selector::rendezvous(key.as_bytes(), member))
+            });
+        }
+        members
+    }
+
+    pub fn set_weight(&self, member: &str, weight: u16) -> Result<(), String> {
+        if self.kind != ProxyGroupKind::Weighted || weight == 0 {
+            return Err("weights require weighted group and a positive u16".into());
+        }
+        let index = self
+            .members
+            .iter()
+            .position(|candidate| candidate == member)
+            .ok_or("weight refers to missing group member")?;
+        self.state.lock().unwrap().weights[index] = weight;
+        Ok(())
     }
 
     fn needs_health_check(&self, interval: Duration, now: Instant) -> bool {
@@ -140,9 +269,12 @@ impl ProxyGroup {
                 .is_none_or(|checked| now.saturating_duration_since(checked) >= interval)
     }
 
-    fn start_health_check(&self, now: Instant) -> bool {
+    fn start_health_check(&self, interval: Duration, now: Instant) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.checked_at.is_some_and(|checked| checked == now) {
+        if state
+            .checked_at
+            .is_some_and(|checked| now.saturating_duration_since(checked) < interval)
+        {
             return false;
         }
         state.checked_at = Some(now);
@@ -156,6 +288,40 @@ impl ProxyGroup {
     }
 }
 
+pub fn start_health_monitor(outbounds: Outbounds) -> io::Result<()> {
+    if !outbounds
+        .snapshot()
+        .groups
+        .values()
+        .any(|group| group.kind == ProxyGroupKind::UrlTest)
+    {
+        return Ok(());
+    }
+    thread::Builder::new()
+        .name("outbound-health".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            loop {
+                let snapshot = outbounds.snapshot();
+                for group in snapshot.groups.values() {
+                    let now = Instant::now();
+                    if group.needs_health_check(snapshot.health_interval, now)
+                        && group.start_health_check(snapshot.health_interval, now)
+                    {
+                        let samples = group
+                            .members()
+                            .iter()
+                            .map(|member| snapshot.probe(member))
+                            .collect();
+                        group.complete_health_check(samples);
+                    }
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+        })?;
+    Ok(())
+}
+
 impl Outbounds {
     /// Pin membership for the whole dial, including retries, without holding the update lock.
     pub fn snapshot(&self) -> std::borrow::Cow<'_, Self> {
@@ -167,27 +333,247 @@ impl Outbounds {
 
     pub fn contains(&self, name: &str) -> bool {
         let snapshot = self.snapshot();
-        snapshot.named.contains_key(name) || snapshot.groups.contains_key(name)
+        name.strip_prefix(crate::node::PREFIX)
+            .is_some_and(|id| snapshot.node_ids.target(id).is_some())
+            || builtin(name).is_some()
+            || snapshot.named.contains_key(name)
+            || snapshot.groups.contains_key(name)
+    }
+
+    pub fn validate_groups(&self) -> Result<(), String> {
+        fn visit<'a>(
+            outbounds: &'a Outbounds,
+            name: &'a str,
+            path: &mut Vec<&'a str>,
+            visited: &mut HashMap<&'a str, usize>,
+        ) -> Result<usize, String> {
+            if let Some(id) = name.strip_prefix(crate::node::PREFIX)
+                && outbounds.node_ids.target(id).is_some()
+            {
+                return Ok(0);
+            }
+            if let Some(start) = path.iter().position(|ancestor| *ancestor == name) {
+                let mut cycle = path[start..].to_vec();
+                cycle.push(name);
+                return Err(format!("proxy group cycle: {}", cycle.join(" -> ")));
+            }
+            if builtin(name).is_some() || outbounds.named.contains_key(name) {
+                return Ok(0);
+            }
+            if let Some(depth) = visited.get(name) {
+                if path.len() + depth > 64 {
+                    return Err(format!("proxy group nesting exceeds 64 levels at {name:?}"));
+                }
+                return Ok(*depth);
+            }
+            let group = outbounds.groups.get(name).ok_or_else(|| {
+                format!(
+                    "proxy group {:?} uses undefined outbound or group {name:?}",
+                    path.last().copied().unwrap_or(name)
+                )
+            })?;
+            if path.len() == 64 {
+                return Err(format!("proxy group nesting exceeds 64 levels at {name:?}"));
+            }
+            path.push(name);
+            let mut depth = 1;
+            for member in group.members() {
+                depth = depth.max(1 + visit(outbounds, member, path, visited)?);
+            }
+            path.pop();
+            visited.insert(name, depth);
+            Ok(depth)
+        }
+        let mut names: Vec<_> = self.groups.keys().map(String::as_str).collect();
+        for (_, name) in self.node_ids.iter() {
+            if builtin(name).is_some() || self.groups.contains_key(name) {
+                return Err(format!(
+                    "node identity target {name:?} is not a concrete node"
+                ));
+            }
+        }
+        for (id, _) in self.node_ids.iter() {
+            let alias = format!("{}{}", crate::node::PREFIX, id.as_str());
+            if self.named.contains_key(&alias) || self.groups.contains_key(&alias) {
+                return Err(format!(
+                    "explicit node identity {alias:?} conflicts with an outbound"
+                ));
+            }
+        }
+        names.sort_unstable();
+        let mut visited = HashMap::new();
+        for name in names {
+            if self.named.contains_key(name) {
+                return Err(format!("proxy group {name:?} conflicts with outbound"));
+            }
+            visit(self, name, &mut Vec::new(), &mut visited)?;
+        }
+        Ok(())
     }
 
     pub fn candidates(&self, name: &str) -> Result<Vec<String>, String> {
-        if self.named.contains_key(name) {
-            return Ok(vec![name.to_string()]);
+        self.resolve_candidates(name, true)
+            .map(|paths| paths.into_iter().map(|path| path[0].clone()).collect())
+    }
+
+    /// The leaf comes first, followed by its groups, matching the Clash connection API.
+    pub(crate) fn resolve_candidates(
+        &self,
+        name: &str,
+        check_health: bool,
+    ) -> Result<Vec<Vec<String>>, String> {
+        self.resolve_for_flow(name, check_health, None)
+    }
+
+    pub(crate) fn resolve_for_flow(
+        &self,
+        name: &str,
+        check_health: bool,
+        flow: Option<(&str, &str)>,
+    ) -> Result<Vec<Vec<String>>, String> {
+        let mut paths = Vec::new();
+        self.collect_candidates(
+            name,
+            check_health,
+            flow,
+            &mut Vec::new(),
+            &mut std::collections::HashSet::new(),
+            &mut paths,
+        )?;
+        Ok(paths)
+    }
+
+    fn collect_candidates(
+        &self,
+        name: &str,
+        check_health: bool,
+        flow: Option<(&str, &str)>,
+        ancestors: &mut Vec<String>,
+        visited: &mut std::collections::HashSet<String>,
+        paths: &mut Vec<Vec<String>>,
+    ) -> Result<(), String> {
+        if let Some(id) = name.strip_prefix(crate::node::PREFIX)
+            && self.node_ids.target(id).is_some()
+        {
+            let (target, _) = self.node_ids.resolve(id, &self.named)?;
+            if visited.insert(target.to_owned()) {
+                paths.push(
+                    std::iter::once(target.to_owned())
+                        .chain(std::iter::once(name.to_owned()))
+                        .chain(ancestors.iter().rev().cloned())
+                        .collect(),
+                );
+            }
+            return Ok(());
+        }
+        if ancestors.iter().any(|ancestor| ancestor == name) {
+            return Err(format!("proxy group recursion at {name:?}"));
+        }
+        if !visited.insert(name.to_owned()) {
+            return Ok(());
+        }
+        if builtin(name).is_some() || self.named.contains_key(name) {
+            paths.push(
+                std::iter::once(builtin(name).unwrap_or(name).to_owned())
+                    .chain(ancestors.iter().rev().cloned())
+                    .collect(),
+            );
+            return Ok(());
+        }
+        if ancestors.len() >= 64 {
+            return Err(format!("proxy group nesting exceeds 64 levels at {name:?}"));
         }
         let group = self
             .groups
             .get(name)
             .ok_or_else(|| format!("outbound or proxy group {name:?} not found"))?;
-        let now = Instant::now();
-        if group.needs_health_check(self.health_interval, now) && group.start_health_check(now) {
-            let samples = group
-                .members()
-                .iter()
-                .map(|member| self.probe(member))
-                .collect();
-            group.complete_health_check(samples);
+        ancestors.push(name.to_owned());
+        for member in group.ordered_for_flow(flow, check_health) {
+            self.collect_candidates(&member, check_health, flow, ancestors, visited, paths)?;
+            if paths
+                .last()
+                .is_some_and(|path| matches!(path[0].as_str(), "PASS" | "REJECT"))
+            {
+                break;
+            }
         }
-        Ok(group.ordered_members())
+        ancestors.pop();
+        Ok(())
+    }
+
+    pub fn bind_rule_groups(&self, router: &Router) {
+        let snapshot = self.snapshot();
+        if snapshot
+            .groups
+            .values()
+            .any(|group| group.members().iter().any(|name| name == "PASS"))
+        {
+            let outbounds = self.clone();
+            router.set_group_bypass(move |name| {
+                outbounds
+                    .preview_chain(name)
+                    .is_ok_and(|path| path.last().is_some_and(|name| name == "PASS"))
+            });
+        }
+    }
+
+    pub fn preview_chain(&self, name: &str) -> Result<Vec<String>, String> {
+        let snapshot = self.snapshot();
+        let mut path = snapshot
+            .resolve_candidates(name, false)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("outbound group {name:?} has no usable member"))?;
+        path.reverse();
+        Ok(path)
+    }
+
+    pub(crate) fn record_chain_result(&self, path: &[String], latency: Option<Duration>) {
+        for edge in path.windows(2) {
+            self.record_result(&edge[1], &edge[0], latency);
+        }
+    }
+
+    pub fn record_traffic(&self, chain: &[String], finished: bool, bytes: u64, elapsed: Duration) {
+        let snapshot = self.snapshot();
+        for edge in chain.windows(2) {
+            let Some(group) = snapshot.groups.get(&edge[1]) else {
+                continue;
+            };
+            let Some(index) = group.members.iter().position(|member| member == &edge[0]) else {
+                continue;
+            };
+            let mut state = group.state.lock().unwrap();
+            let sample = &mut state.telemetry[index];
+            if finished {
+                sample.active = sample.active.saturating_sub(1);
+                sample.transferred(bytes, elapsed);
+            } else {
+                sample.active = sample.active.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn passive_metrics(&self) -> Vec<(String, Vec<(String, crate::selector::Sample)>)> {
+        let snapshot = self.snapshot();
+        let mut result: Vec<_> = snapshot
+            .groups
+            .iter()
+            .map(|(name, group)| {
+                let state = group.state.lock().unwrap();
+                (
+                    name.clone(),
+                    group
+                        .members
+                        .iter()
+                        .cloned()
+                        .zip(state.telemetry.iter().copied())
+                        .collect(),
+                )
+            })
+            .collect();
+        result.sort_by(|a, b| a.0.cmp(&b.0));
+        result
     }
 
     pub fn vless_candidates(&self, name: &str) -> Vec<Vless> {
@@ -217,6 +603,9 @@ impl Outbounds {
         }
         state.samples[index] = latency;
         state.failed[index] = latency.is_none();
+        if let Some(sample) = state.telemetry.get_mut(index) {
+            sample.connected(latency, Instant::now());
+        }
     }
 
     fn probe(&self, name: &str) -> Option<Duration> {
@@ -225,26 +614,50 @@ impl Outbounds {
 
     /// Connects through the named outbound to `url`'s host and returns the connect latency.
     pub fn probe_url(&self, name: &str, url: &str, timeout: Duration) -> Option<Duration> {
-        let outbound = self.named.get(name)?;
         let target = parse_health_target(url)?;
-        let deadline = Instant::now() + timeout;
-        let started = Instant::now();
-        let ok = match outbound {
-            NamedOutbound::Vless(vless) => vless
-                .connect_until(&target.0, target.1, self.routing_mark, deadline)
-                .is_ok(),
-            NamedOutbound::Socks5(socks) => socks
-                .connect_until(
-                    &match target.0.parse::<IpAddr>() {
-                        Ok(ip) => Target::Ip((ip, target.1).into()),
-                        Err(_) => Target::Domain(target.0, target.1),
-                    },
-                    self.routing_mark,
-                    deadline,
-                )
-                .is_ok(),
+        let target = match target.0.parse::<IpAddr>() {
+            Ok(ip) => Target::Ip((ip, target.1).into()),
+            Err(_) => Target::Domain(target.0, target.1),
         };
-        ok.then(|| started.elapsed())
+        let started = Instant::now();
+        let deadline = started + timeout;
+        for path in self.resolve_candidates(name, false).ok()? {
+            let member = &path[0];
+            let ok = match self.named.get(member) {
+                Some(NamedOutbound::Vless(vless)) => {
+                    let host = match &target {
+                        Target::Ip(addr) => addr.ip().to_string(),
+                        Target::Domain(host, _) => host.clone(),
+                    };
+                    vless
+                        .connect_until(&host, target_port(&target), self.routing_mark, deadline)
+                        .is_ok()
+                }
+                Some(NamedOutbound::Socks5(socks)) => socks
+                    .connect_until(&target, self.routing_mark, deadline)
+                    .is_ok(),
+                None if member == "DIRECT" => {
+                    socks5::connect_direct_until(&target, self.routing_mark, deadline).is_ok()
+                }
+                None => return None,
+            };
+            if ok {
+                return Some(started.elapsed());
+            }
+        }
+        None
+    }
+}
+
+fn builtin(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("DIRECT") {
+        Some("DIRECT")
+    } else if name.eq_ignore_ascii_case("REJECT") {
+        Some("REJECT")
+    } else if name.eq_ignore_ascii_case("PASS") {
+        Some("PASS")
+    } else {
+        None
     }
 }
 
@@ -307,11 +720,13 @@ pub fn dns_dial(
         };
         let outbounds = outbounds.snapshot();
         let candidates = outbounds
-            .candidates(name)
+            .resolve_candidates(name, true)
             .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
         let mut last = None;
-        for member in candidates {
-            let result = match outbounds.named.get(&member) {
+        for path in candidates {
+            let member = &path[0];
+            let started = Instant::now();
+            let result = match outbounds.named.get(member) {
                 Some(NamedOutbound::Socks5(proxy)) => proxy
                     .connect_until(&Target::Ip(address), outbounds.routing_mark, deadline)
                     .map(|(stream, _)| Stream::Tcp(stream)),
@@ -332,11 +747,19 @@ pub fn dns_dial(
                             })?;
                         Ok(Stream::Unix(local))
                     }),
+                None if member == "DIRECT" => socks5::connect_direct_until(
+                    &Target::Ip(address),
+                    outbounds.routing_mark,
+                    deadline,
+                )
+                .map(Stream::Tcp),
+                None if member == "REJECT" => return Err(io::ErrorKind::PermissionDenied.into()),
                 None => Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!("outbound {member:?} not available"),
                 )),
             };
+            outbounds.record_chain_result(&path, result.is_ok().then(|| started.elapsed()));
             match result {
                 Ok(stream) => return Ok(stream),
                 Err(error) => last = Some(error),
@@ -419,6 +842,7 @@ fn dial(
     router: &Router,
     outbounds: &Outbounds,
 ) -> io::Result<(Upstream, Vec<String>)> {
+    let _admission = router.admit().ok_or(io::ErrorKind::PermissionDenied)?;
     dial_action(
         t,
         route_target_device(t, source, device, "tcp", router),
@@ -446,6 +870,30 @@ fn dial_action(
     observation: Option<(SocketAddr, &str)>,
 ) -> io::Result<(Upstream, Vec<String>)> {
     match action {
+        Action::Strict(node) => {
+            let snapshot = outbounds.snapshot();
+            let ip = match t {
+                Target::Ip(address) => Some(address.ip()),
+                _ => None,
+            };
+            let (name, mark) = snapshot.egress.authorize(&node, &snapshot, ip)?;
+            let mut pinned = snapshot.into_owned();
+            pinned.routing_mark = mark;
+            let resolved;
+            let target = match t {
+                Target::Domain(domain, port) => {
+                    resolved = Target::Ip(crate::egress_probe::resolve_ipv4(
+                        &pinned, &node, domain, *port,
+                    )?);
+                    &resolved
+                }
+                _ => t,
+            };
+            pinned.egress.authorize(&node, &pinned, ip)?;
+            let upstream = dial_named(target, &name, &pinned)?;
+            pinned.egress.authorize(&node, &pinned, ip)?;
+            Ok((upstream, vec![name, format!("strict:{node}")]))
+        }
         Action::Direct => {
             let domain = match (t, ADAPTIVE.get()) {
                 (Target::Domain(domain, _), Some(hook)) => Some((domain, hook)),
@@ -454,7 +902,7 @@ fn dial_action(
             if let Some((domain, hook)) = domain
                 && let Some(name) = hook.override_for(domain)
             {
-                return dial_action(t, Action::Outbound(name), outbounds, observation);
+                return dial_action(t, Action::Outbound(name.into()), outbounds, observation);
             }
             let started = observation.map(|_| Instant::now());
             let result = socks5::connect_direct_marked(t, outbounds.routing_mark);
@@ -477,39 +925,41 @@ fn dial_action(
             }
             result.map(|stream| (Upstream::Direct(stream), vec!["DIRECT".to_owned()]))
         }
-        Action::Reject => Err(io::Error::new(
+        Action::Reject | Action::Drop => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "rejected by rule",
         )),
         Action::Outbound(n) => {
             let outbounds = outbounds.snapshot();
+            let device = observation
+                .map(|(source, _)| source.ip().to_string())
+                .unwrap_or_default();
+            let service = match t {
+                Target::Domain(host, _) => host.clone(),
+                Target::Ip(address) => address.ip().to_string(),
+            };
             let candidates = outbounds
-                .candidates(&n)
+                .resolve_for_flow(&n, true, Some((&device, &service)))
                 .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
             let mut last_error = None;
-            for member in candidates {
+            for chain in candidates {
+                let member = &chain[0];
                 let started = Instant::now();
-                match dial_named(t, &member, &outbounds) {
-                    Ok(upstream) => {
-                        outbounds.record_result(&n, &member, Some(started.elapsed()));
-                        let chain = if member == n {
-                            vec![member]
-                        } else {
-                            vec![member, n]
-                        };
-                        return Ok((upstream, chain));
+                let result = match member.as_str() {
+                    "DIRECT" => socks5::connect_direct_marked(t, outbounds.routing_mark)
+                        .map(Upstream::Direct),
+                    "REJECT" => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "rejected by group",
+                        ));
                     }
-                    Err(error) => {
-                        outbounds.record_result(&n, &member, None);
-                        last_error = Some(error);
-                        if outbounds
-                            .groups
-                            .get(&n)
-                            .is_some_and(|group| group.kind() == ProxyGroupKind::Select)
-                        {
-                            break;
-                        }
-                    }
+                    _ => dial_named(t, member, &outbounds),
+                };
+                outbounds.record_chain_result(&chain, result.is_ok().then(|| started.elapsed()));
+                match result {
+                    Ok(upstream) => return Ok((upstream, chain)),
+                    Err(error) => last_error = Some(error),
                 }
             }
             Err(last_error.unwrap_or_else(|| {
@@ -586,16 +1036,19 @@ fn register_tcp(
     target: &Target,
     identity: &Identity,
     chain: Vec<String>,
-) -> stats::Registration {
+    router: &Router,
+) -> io::Result<stats::Registration> {
+    let _admission = router.admit().ok_or(io::ErrorKind::PermissionDenied)?;
     let proxy_target = (!matches!(upstream, Upstream::Direct(_)) && identity.host.is_some())
         .then(|| (target_port(target), Instant::now()));
-    stats::register_observed(
+    Ok(stats::register_observed(
         describe(peer, target, upstream, identity, chain),
         Some(client),
         proxy_target,
-    )
+    ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     c: TcpStream,
     up: Upstream,
@@ -604,9 +1057,10 @@ fn run(
     target: &Target,
     identity: &Identity,
     chain: Vec<String>,
+    router: &Router,
 ) -> io::Result<(u64, u64)> {
     let mode = stats::effective_mode(mode);
-    let registration = register_tcp(&c, &up, peer, target, identity, chain);
+    let registration = register_tcp(&c, &up, peer, target, identity, chain, router)?;
     let meter = registration.meter.clone();
     match up {
         Upstream::Direct(up) | Upstream::Socks5(up, _) => {
@@ -770,7 +1224,7 @@ fn handle_socks5(
         "socks5",
         peer,
         &target,
-        run(c, up, mode, peer, &target, &identity, chain),
+        run(c, up, mode, peer, &target, &identity, chain, &snapshot),
     );
 }
 
@@ -857,7 +1311,13 @@ fn handle_http(
     };
     let result = if let Some(plain) = req.plain {
         let _ = c.set_nodelay(true);
-        let registration = register_tcp(&c, &up, peer, &target, &identity, chain);
+        let registration = match register_tcp(&c, &up, peer, &target, &identity, chain, &snapshot) {
+            Ok(registration) => registration,
+            Err(error) => {
+                log_result("http", peer, &target, Err(error));
+                return;
+            }
+        };
         let meter = registration.meter.clone();
         let result = match up {
             Upstream::Direct(up) | Upstream::Socks5(up, _) => {
@@ -877,7 +1337,7 @@ fn handle_http(
         result
     } else {
         c.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .and_then(|_| run(c, up, mode, peer, &target, &identity, chain))
+            .and_then(|_| run(c, up, mode, peer, &target, &identity, chain, &snapshot))
     };
     log_result("http", peer, &target, result);
 }
@@ -1042,12 +1502,18 @@ fn handle_intercept(
             .as_ref()
             .map(|(source, domain)| (*source, domain.as_str())),
     );
-    let (up, chain) = match dial_action(
-        &target,
-        selected,
-        &outbounds,
-        peer.zip(identity.host.as_deref()),
-    ) {
+    let dialed = {
+        let Some(_admission) = router_snapshot.admit() else {
+            return;
+        };
+        dial_action(
+            &target,
+            selected,
+            &outbounds,
+            peer.zip(identity.host.as_deref()),
+        )
+    };
+    let (up, chain) = match dialed {
         Ok(s) => s,
         Err(e) => {
             log_result(kind, peer, &target, Err(e));
@@ -1058,7 +1524,16 @@ fn handle_intercept(
         kind,
         peer,
         &target,
-        run(c, up, mode, peer, &target, &identity, chain),
+        run(
+            c,
+            up,
+            mode,
+            peer,
+            &target,
+            &identity,
+            chain,
+            &router_snapshot,
+        ),
     );
 }
 
@@ -1084,14 +1559,15 @@ mod tests {
     fn failed_direct_domain_dial_reaches_adaptive_hook() {
         static FAILURES: AtomicUsize = AtomicUsize::new(0);
         assert!(set_adaptive_hook(CountingHook(&FAILURES)));
-        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
-        let target = Target::Domain("adaptive-failure.test".into(), port);
+        // Port zero is never a connectable TCP endpoint. Unlike a freshly closed
+        // ephemeral port, it cannot be turned into a successful connection by a
+        // host-level transparent proxy, so this exercises the failure hook
+        // deterministically without depending on external network behavior.
+        let target = Target::Domain("adaptive-failure.test".into(), 0);
         let _ = dial_action(&target, Action::Direct, &Outbounds::default(), None);
         let counted = FAILURES.load(Ordering::SeqCst);
         let _ = dial_action(
-            &Target::Domain("localhost".into(), port),
+            &Target::Domain("localhost".into(), 0),
             Action::Direct,
             &Outbounds::default(),
             None,
@@ -1139,8 +1615,127 @@ mod tests {
         let now = Instant::now();
         assert!(group.needs_health_check(Duration::from_secs(60), now));
         assert_eq!(group.state.lock().unwrap().checked_at, None);
-        assert!(group.start_health_check(now));
+        assert!(group.start_health_check(Duration::from_secs(60), now));
         assert!(!group.needs_health_check(Duration::from_secs(60), now));
+    }
+
+    #[test]
+    fn explicit_node_selects_one_leaf_and_does_not_resolve_a_group() {
+        let mut outbounds = Outbounds {
+            node_ids: Arc::new(
+                crate::node::NodeBindings::compile(&[("dedicated".into(), "edge".into())]).unwrap(),
+            ),
+            named: Arc::new(HashMap::from([(
+                "edge".into(),
+                NamedOutbound::Socks5(Socks5Client::parse_link("socks5://127.0.0.1:1080").unwrap()),
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(
+            outbounds
+                .resolve_candidates("node:dedicated", false)
+                .unwrap(),
+            [vec!["edge".to_owned(), "node:dedicated".to_owned()]]
+        );
+        Arc::make_mut(&mut outbounds.named).remove("edge");
+        assert!(
+            outbounds
+                .resolve_candidates("node:dedicated", false)
+                .is_err()
+        );
+        Arc::make_mut(&mut outbounds.groups).insert(
+            "edge".into(),
+            Arc::new(ProxyGroup::new(
+                ProxyGroupKind::Fallback,
+                vec!["DIRECT".into()],
+            )),
+        );
+        assert!(outbounds.validate_groups().is_err());
+        assert!(
+            outbounds
+                .resolve_candidates("node:dedicated", false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn weighted_and_sticky_selection_are_deterministic_and_previews_are_read_only() {
+        let weighted = ProxyGroup::new(ProxyGroupKind::Weighted, vec!["a".into(), "b".into()]);
+        weighted.set_weight("b", 3).unwrap();
+        let first = weighted.selected();
+        for _ in 0..10 {
+            assert_eq!(weighted.selected(), first);
+        }
+        let picks: Vec<_> = (0..4)
+            .map(|_| weighted.ordered_members()[0].clone())
+            .collect();
+        assert_eq!(picks, ["a", "b", "b", "b"]);
+        assert!(weighted.set_weight("a", 0).is_err());
+        let sticky = ProxyGroup::new(
+            ProxyGroupKind::StickyDevice,
+            vec!["a".into(), "b".into(), "c".into()],
+        );
+        let first = sticky.ordered_for_flow(Some(("device-a", "one.test")), true);
+        assert_eq!(
+            first,
+            sticky.ordered_for_flow(Some(("device-a", "other.test")), true)
+        );
+        let service = ProxyGroup::new(
+            ProxyGroupKind::StickyService,
+            vec!["a".into(), "b".into(), "c".into()],
+        );
+        assert_eq!(
+            service.ordered_for_flow(Some(("device-a", "video.test")), true),
+            service.ordered_for_flow(Some(("device-b", "video.test")), true)
+        );
+    }
+
+    #[test]
+    fn adaptive_hysteresis_cooldown_and_passive_load_do_not_conflate_rtt_and_throughput() {
+        let group = Arc::new(ProxyGroup::new(
+            ProxyGroupKind::Adaptive,
+            vec!["a".into(), "b".into()],
+        ));
+        let now = Instant::now();
+        {
+            let mut state = group.state.lock().unwrap();
+            state.telemetry = [100.0, 95.0]
+                .into_iter()
+                .map(|rtt| crate::selector::Sample {
+                    rtt_ms: rtt,
+                    success_rate: 1.0,
+                    measured: Some(now),
+                    ..Default::default()
+                })
+                .collect();
+        }
+        assert_eq!(
+            group.ordered_members()[0],
+            "a",
+            "small improvements must not oscillate"
+        );
+        group.state.lock().unwrap().telemetry[1].rtt_ms = 20.0;
+        assert_eq!(group.ordered_members()[0], "b");
+        group.state.lock().unwrap().telemetry[0].rtt_ms = 1.0;
+        assert_eq!(group.ordered_members()[0], "b", "switch cooldown must hold");
+        group.state.lock().unwrap().switched_at = Some(now - Duration::from_secs(16));
+        assert_eq!(group.ordered_members()[0], "a");
+        let outbounds = Outbounds {
+            groups: Arc::new(HashMap::from([("adaptive".into(), group.clone())])),
+            ..Default::default()
+        };
+        let chain = vec!["a".into(), "adaptive".into()];
+        outbounds.record_traffic(&chain, false, 0, Duration::ZERO);
+        assert_eq!(group.state.lock().unwrap().telemetry[0].active, 1);
+        outbounds.record_traffic(&chain, true, 1_000_000, Duration::from_secs(1));
+        let sample = group.state.lock().unwrap().telemetry[0];
+        assert_eq!(sample.active, 0);
+        assert_eq!(sample.rtt_ms, 1.0);
+        assert!(sample.throughput_bps > 0.0);
+        for _ in 0..3 {
+            outbounds.record_result("adaptive", "a", None);
+        }
+        assert!(!group.ordered_members().contains(&"a".into()));
     }
 
     #[test]

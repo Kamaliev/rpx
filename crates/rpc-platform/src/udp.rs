@@ -19,7 +19,14 @@ pub fn worker_pair() -> io::Result<(UnixStream, UnixStream)> {
 }
 
 pub fn listener(addr: SocketAddr) -> io::Result<UdpSocket> {
+    listener_on(addr, None)
+}
+
+pub fn listener_on(addr: SocketAddr, interface: Option<&str>) -> io::Result<UdpSocket> {
     let sock = transparent(addr)?;
+    if let Some(interface) = interface {
+        sock.bind_device(Some(interface.as_bytes()))?;
+    }
     if addr.is_ipv6() {
         linux::set_socket_flag(&sock, libc::SOL_IPV6, libc::IPV6_RECVORIGDSTADDR)?;
     }

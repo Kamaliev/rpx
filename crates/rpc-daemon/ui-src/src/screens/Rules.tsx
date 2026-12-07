@@ -4,76 +4,136 @@ import { Donut, Meter } from "../charts";
 import { useConnections } from "../live";
 import { Card, Cards, Err, Head, Pill, Search, Section, Segmented } from "../ui";
 import { Icon } from "../icons";
+import PolicyEditor from "./PolicyEditor";
 
-type Step = { rule: number; line: number; kind: string; matched: boolean; selected: boolean };
-type Explanation = { action: string; selected_rule: number | null; steps: Step[] };
+type Status = "matched" | "missed" | "missing_data" | "skipped";
+type Condition = { kind: string; payload: string; status: Status; children: Condition[] };
+type Step = { rule: number; line: number; kind: string; payload: string; status: Status; selected: boolean; bypassed: boolean; conditions: Condition[] };
+type Explanation = {
+  action: string;
+  policy_id?: string | null;
+  priority?: number | null;
+  guard_status?: string | null;
+  kernel_execution?: string;
+  decision?: string;
+  egress?: { node: string; endpoint: string; expected_public_ips: string[]; observed_public_ip: string | null; verification_expires_in_seconds: number | null } | null;
+  constraints?: { direct: boolean; fallback: boolean; adaptive: boolean; learning_override: boolean } | null;
+  source: "rule" | "default" | "device_policy" | "temporary_override" | "strict" | "graph_inherited";
+  chain: string[] | null;
+  chain_error: string | null;
+  steps: Step[];
+};
 
 const describe = (r: Rule) => (r.type === "MATCH" ? "everything else" : r.payload);
+const statusLabel: Record<Status, string> = {
+  matched: "Matched", missed: "Did not match", missing_data: "Missing input", skipped: "Not evaluated",
+};
 
-function Tester({ rules, initial }: { rules: Rule[]; initial: URLSearchParams }) {
+function Conditions({ items }: { items: Condition[] }) {
+  return (
+    <ul className="condition-tree">
+      {items.map((item, index) => (
+        <li key={index}>
+          <div className="condition-line">
+            <code>{item.kind}{!["AND", "OR", "NOT"].includes(item.kind) && " " + item.payload}</code>
+            <span className={item.status === "missing_data" ? "warn-text" : "muted"}>{statusLabel[item.status]}</span>
+          </div>
+          {item.children.length > 0 && <Conditions items={item.children} />}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function TraceRule({ step }: { step: Step }) {
+  return (
+    <details className={step.selected ? "trace-rule hit" : "trace-rule"}>
+      <summary>
+        <span>Line {step.line} · {step.kind} {step.kind === "MATCH" ? "everything else" : step.payload}</span>
+        <small>{step.bypassed ? "Matched · continued by PASS" : statusLabel[step.status]}</small>
+      </summary>
+      {step.conditions.length > 0 && <Conditions items={step.conditions} />}
+      {step.status === "missing_data" && <p className="muted">Supply the corresponding domain, IP, port, or device to evaluate this rule.</p>}
+      <button className="ghost small" onClick={() => go("rules", { line: String(step.line) })}>Find in list</button>
+    </details>
+  );
+}
+
+function Tester({ initial }: { initial: URLSearchParams }) {
   const [form, setForm] = useState({
     domain: initial.get("domain") ?? "", ip: initial.get("ip") ?? "", port: initial.get("port") ?? "443",
-    network: "tcp", device: "",
+    network: "tcp", device: "", source_ip: "", source_port: "", process_name: "", interface: "", service: "", utc_minute: "",
   });
   const [result, setResult] = useState<Explanation | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [showSkipped, setShowSkipped] = useState(false);
+  const [pending, setPending] = useState(false);
   const run = (event?: FormEvent) => {
     event?.preventDefault();
-    const body: Record<string, unknown> = { network: form.network };
-    if (form.domain.trim()) body.domain = form.domain.trim().toLowerCase();
-    if (form.ip.trim()) body.ip = form.ip.trim();
-    if (form.port) body.port = Number(form.port);
-    if (form.device.trim()) body.device = form.device.trim();
+    const body: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(form)) {
+      if (value.trim()) body[key] = ["port", "source_port", "utc_minute"].includes(key) ? Number(value) : value.trim();
+    }
     setError(null);
-    api<Explanation>("POST", "/rules/explain", body).then(setResult, (e) => { setResult(null); setError(errorText(e)); });
+    setResult(null);
+    setPending(true);
+    api<Explanation>("POST", "/rules/explain", body).then(setResult, (e) => setError(errorText(e)))
+      .finally(() => setPending(false));
   };
   const ran = useRef(false);
   useEffect(() => {
     if (!ran.current && (initial.get("domain") || initial.get("ip"))) { ran.current = true; run(); }
   });
-  const set = (key: keyof typeof form) => (e: { target: { value: string } }) => setForm({ ...form, [key]: e.target.value });
-  const policy = result?.steps[0]?.kind === "DEVICE-POLICY";
-  const skipped = result && !policy ? result.steps.filter((s) => !s.selected) : [];
-  const chosen = result?.selected_rule != null ? rules[result.selected_rule] : undefined;
+  const set = (key: keyof typeof form) => (e: { target: { value: string } }) =>
+    setForm({ ...form, [key]: e.target.value });
+  const chosen = result?.source === "rule" ? result.steps.find((step) => step.selected) : undefined;
+  const earlier = result?.steps.filter((step) => !step.selected) ?? [];
+  const reasons = {
+    rule: "First matching rule", default: "No rule matched. Default action.",
+    device_policy: "Device policy", temporary_override: "Temporary device override",
+    strict: "Mandatory strict policy — no alternate egress", graph_inherited: "Graph recommendation",
+  };
   return (
-    <Section title="Where would it go?" hint="Type a site and see which rule catches it, step by step.">
+    <Section title="Where would it go?" hint="Test a route using the details you enter and the current group selections.">
       <form className="tester" onSubmit={run}>
-        <label className="grow"><span>Domain</span><input placeholder="youtube.com" value={form.domain} onChange={set("domain")} /></label>
-        <label><span>IP (optional)</span><input placeholder="203.0.113.8" value={form.ip} onChange={set("ip")} /></label>
-        <label className="narrow"><span>Port</span><input inputMode="numeric" value={form.port} onChange={set("port")} /></label>
-        <label className="narrow"><span>Protocol</span><select value={form.network} onChange={set("network")}><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
-        <label><span>Device (optional)</span><input placeholder="name or MAC" value={form.device} onChange={set("device")} /></label>
-        <button className="primary" type="submit"><Icon name="arrow" size={15} />Test</button>
+        <label className="grow"><span>Domain</span><input placeholder="example.com" value={form.domain} onChange={set("domain")} /></label>
+        <label><span>Destination IP</span><input placeholder="203.0.113.8" value={form.ip} onChange={set("ip")} /></label>
+        <label className="narrow"><span>Destination port</span><input type="number" min="0" max="65535" value={form.port} onChange={set("port")} /></label>
+        <label className="narrow"><span>Protocol</span><select value={form.network} onChange={set("network")}><option value="tcp">TCP</option><option value="udp">UDP</option><option value="dns">DNS</option><option value="">Unspecified</option></select></label>
+        <details className="tester-source">
+          <summary>Source details</summary>
+          <div className="tester">
+            <label><span>Source IP</span><input placeholder="192.0.2.3" value={form.source_ip} onChange={set("source_ip")} /></label>
+            <label className="narrow"><span>Source port</span><input type="number" min="0" max="65535" value={form.source_port} onChange={set("source_port")} /></label>
+            <label><span>Device</span><input placeholder="Device ID or MAC" value={form.device} onChange={set("device")} /></label>
+            <label><span>Process name (simulation)</span><input value={form.process_name} onChange={set("process_name")} /></label>
+            <label><span>Interface</span><input value={form.interface} onChange={set("interface")} /></label>
+            <label><span>Service</span><input value={form.service} onChange={set("service")} /></label>
+            <label><span>UTC minute (0–1439; blank = now)</span><input type="number" min="0" max="1439" value={form.utc_minute} onChange={set("utc_minute")} /></label>
+          </div>
+        </details>
+        <button className="primary" type="submit" disabled={pending}><Icon name="arrow" size={15} />{pending ? "Testing…" : "Test route"}</button>
       </form>
       <Err text={error} />
       {result && (
-        <div className="verdict">
-          <div className="trace">
-            <div className="hop start"><small>Request</small><b>{form.domain || form.ip || "any"}{form.port && `:${form.port}`}</b></div>
-            {policy ? (
-              <div className="hop hit"><small>Device policy</small><b>{form.device}</b><span className="muted">A per-device override decides before any rule.</span></div>
-            ) : (
-              <>
-                {skipped.length > 0 && (
-                  <button className="hop skipped" onClick={() => setShowSkipped(!showSkipped)}>
-                    <small>{skipped.length} rule{skipped.length === 1 ? "" : "s"} did not match</small>
-                    <span className="muted">{showSkipped ? "hide" : "show"}</span>
-                  </button>
-                )}
-                {showSkipped && skipped.map((s) => (
-                  <div key={s.rule} className="hop miss"><small>line {s.line}</small><span>{s.kind} {rules[s.rule]?.payload}</span></div>
-                ))}
-                {chosen ? (
-                  <div className="hop hit"><small>Matched · line {chosen.line}</small><b>{chosen.type} {describe(chosen)}</b>
-                    <button className="ghost small" onClick={() => go("rules", { line: String(chosen.line) })}>Find in list</button></div>
-                ) : <div className="hop hit"><small>No rule matched</small><b>Default action</b></div>}
-              </>
-            )}
-            <div className="hop end" style={{ borderColor: colorFor(result.action) }}>
-              <small>Goes to</small><b style={{ color: colorFor(result.action) }}>{result.action}</b>
-            </div>
+        <div className="trace-result" aria-live="polite">
+          <div className="hop end" style={{ borderColor: colorFor(result.action) }}>
+            <small>{reasons[result.source]}</small>
+            <b>{result.chain?.join(" → ") ?? result.action}</b>
+            <Err text={result.chain_error} />
+            {result.policy_id && <small>Policy {result.policy_id} · Priority {result.priority}</small>}
+            {result.guard_status && <strong className={result.guard_status === "ACTIVE" ? "" : "warn-text"}>{result.guard_status}</strong>}
+            {result.decision && <strong>{result.decision}</strong>}
+            {result.egress && <small>Node {result.egress.node} · Endpoint {result.egress.endpoint} · Expected {result.egress.expected_public_ips.join(", ")} · Observed {result.egress.observed_public_ip ?? "Unknown"} · TTL {result.egress.verification_expires_in_seconds ?? 0}s</small>}
+            {result.constraints && <p>DIRECT, fallback, adaptive node changes and learning overrides are prohibited.</p>}
+            {result.kernel_execution && <small>{result.kernel_execution}</small>}
           </div>
+          {chosen && <TraceRule step={chosen} />}
+          {earlier.length > 0 && (
+            <details className="trace-earlier">
+              <summary>{earlier.length} earlier {earlier.length === 1 ? "rule" : "rules"} checked</summary>
+              {earlier.map((step) => <TraceRule key={step.rule} step={step} />)}
+            </details>
+          )}
         </div>
       )}
     </Section>
@@ -129,7 +189,8 @@ export default function Rules() {
 
   return (
     <>
-      <Head title="Rules" hint="Rules are checked top to bottom; the first one that matches decides where a connection goes." />
+      <Head title="Rules" hint="Mandatory egress constraints precede device overrides and learning. Otherwise, policy priority and first-match order decide." />
+      <PolicyEditor />
       <Err text={rules.error || diagnostics.error} />
       <Cards>
         <Card label="Rules" value={all.length || "—"} sub={`${actions.length} different exits`} />
@@ -139,7 +200,7 @@ export default function Rules() {
           sub="shadowed or unreachable" onClick={() => setFilter("issues")} />
       </Cards>
       <div className="grid-2">
-        <Tester rules={all} initial={params} />
+        <Tester initial={params} />
         <Section title="Where rules send traffic" hint="Matches per exit. Click to filter the list.">
           {totalHits ? (
             <Donut items={actions.map(([label, e]) => ({ label, value: e.hits }))} center={compact(totalHits)} sub="matches"

@@ -101,16 +101,6 @@ zlib = ["dep:zlib-rs"]
 name = "rustls"
 path = "src/lib.rs"
 
-[[example]]
-name = "test_ca"
-path = "examples/internal/test_ca.rs"
-
-[[bench]]
-name = "benchmarks"
-path = "benches/benchmarks.rs"
-harness = false
-required-features = ["aws_lc_rs"]
-
 [dependencies.aws-lc-rs]
 version = "1.18"
 optional = true

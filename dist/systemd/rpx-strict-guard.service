@@ -1,0 +1,14 @@
+[Unit]
+Description=RPX persistent strict egress firewall
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/nft -f /etc/rpx/strict-guard.nft
+RemainAfterExit=yes
+
+[Install]
+WantedBy=network-pre.target

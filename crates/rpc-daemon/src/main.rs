@@ -1,10 +1,15 @@
 use rpc_net::serve::{InterceptOptions, NamedOutbound};
 use rpc_net::{DEFAULT_BUFFER_POOL_BYTES, Mode, configure_copy_pool, copy_pool_stats, relay};
-use rpc_platform::{TcpIntercept, intercept_listener};
-use rpc_route::Live;
+use rpc_platform::{TcpIntercept, intercept_listener_on};
+use rpc_route::{Live, Router};
 mod api;
 mod config;
+mod policy;
+mod recovery;
 mod releases;
+mod strict_runtime;
+#[cfg(all(test, target_os = "linux"))]
+mod strict_runtime_tests;
 mod subscription;
 use config::{Config, check_outbounds};
 use rpc_dns::{DnsConfig, FakeIp, SharedFakeIp, Suffixes};
@@ -39,6 +44,7 @@ fn usage() -> ! {
         "                  [--proxy-health-url URL --proxy-health-interval SECONDS --proxy-health-timeout SECONDS]"
     );
     eprintln!("                  [--device-policy MAC|IP ACTION]");
+    eprintln!("                  [--policy-snapshot FILE --policy-recovery-state FILE]");
     eprintln!(
         "                  [--admin-listen ADDR --admin-token-file FILE --admin-host HOST --admin-origin URL]"
     );
@@ -49,7 +55,13 @@ fn usage() -> ! {
     eprintln!(
         "                  [--dns-bootstrap IP:PORT] [--dns-upstream-via NAME] [--dns-ca-file PEM]"
     );
-    eprintln!("       rpx check <config>     (SIGHUP to a running rpx reloads the rules)");
+    eprintln!(
+        "                  [--domain-graph-mode off|observe|suggest|auto --domain-graph-file FILE]"
+    );
+    eprintln!("       rpx check <config> [--policy-snapshot FILE --policy-recovery-state FILE]");
+    eprintln!("                         (SIGHUP to a running rpx reloads the rules)");
+    eprintln!("       rpx import-rules FILE  (convert Clash rules to a v2 JSON document)");
+    eprintln!("       rpx strict-plan CONFIG (print the kernel guard; does not install it)");
     eprintln!("       rpx rollback PID [N]   (SIGUSR2 rolls back one router version; default N=1)");
     eprintln!("       rpx backup OUT [--password-file FILE] [--secret PATH]... PATH...");
     eprintln!("       rpx restore BACKUP DIR [--password-file FILE]");
@@ -63,12 +75,45 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("--version" | "-V") if args.len() == 2 => println!("rpx {}", releases::VERSION),
         Some("upgrade") if args.len() == 2 => releases::upgrade().unwrap_or_else(|e| die(e)),
+        #[cfg(target_os = "linux")]
+        Some("entware-try-lock") if args.len() == 2 => {
+            match rpc_platform::try_lock_inherited_fd(9) {
+                Ok(true) => {}
+                Ok(false) => std::process::exit(75),
+                Err(error) => die(error),
+            }
+        }
         Some("relay") if args.len() == 5 => {
             let mode = parse_mode(&args[2]);
             run_relay(mode, &args[3], args[4].clone());
         }
         Some("serve") => serve(&args[2..]),
-        Some("check") if args.len() == 3 => check(&args[2]),
+        Some("check") => check(&args[2..]),
+        Some("import-rules") if args.len() == 3 => {
+            use std::io::Read;
+            let mut text = String::new();
+            std::fs::File::open(&args[2])
+                .and_then(|file| file.take(16 * 1024 * 1024 + 1).read_to_string(&mut text))
+                .unwrap_or_else(|error| die(error));
+            println!(
+                "{}",
+                policy::import_clash(&text).unwrap_or_else(|error| die(error))
+            );
+        }
+        Some("strict-plan") if args.len() == 3 => {
+            let config = Config::load(Path::new(&args[2])).unwrap_or_else(|error| die(error));
+            let document = policy::Document::load(
+                config
+                    .policies
+                    .as_ref()
+                    .unwrap_or_else(|| die("policies is required")),
+            )
+            .unwrap_or_else(|error| die(error));
+            let plan = strict_runtime::plan(&config, &document)
+                .and_then(|plan| plan.compile())
+                .unwrap_or_else(|error| die(error));
+            print!("{plan}");
+        }
         Some("rollback") if (args.len() == 3 || args.len() == 4) => {
             let pid = args[2].parse().unwrap_or_else(|_| usage());
             let count = args.get(3).map_or(1, |value| {
@@ -137,28 +182,70 @@ fn serve(args: &[String]) {
     rpc_platform::install_sigusr1().unwrap_or_else(|e| die(format!("sigusr1: {e}")));
     let proxy_auth = cfg.load_proxy_auth().unwrap_or_else(|e| die(e));
     let mode = cfg.mode.unwrap_or(Mode::Splice);
-    let mut outbounds = cfg.load_outbounds().unwrap_or_else(|e| die(e));
+    let mut outbounds = cfg.load_base_outbounds().unwrap_or_else(|e| die(e));
     let mark = outbounds.routing_mark;
     if mark != 0 {
         rpc_platform::bind_udp(([0, 0, 0, 0], 0).into(), mark)
             .unwrap_or_else(|e| die(format!("SO_MARK 0x{mark:x}: {e}")));
     }
-    let first = cfg.load_router().unwrap_or_else(|e| die(e));
+    let graph_mode = cfg
+        .domain_graph_mode
+        .unwrap_or(rpc_intel::graph::GraphMode::Off);
+    let graph = Arc::new(Mutex::new(
+        rpc_intel::graph::DomainDependencyGraph::default(),
+    ));
+    if let Some(path) = &cfg.domain_graph_file {
+        let (loaded, edges) = api::load_graph(path, Default::default()).unwrap_or_else(|e| die(e));
+        *graph.lock().unwrap() = loaded;
+        if edges != 0 {
+            println!("domain graph: {edges} edges from {}", path.display());
+        }
+    }
+    let initial = recovery::startup(&cfg, &outbounds).unwrap_or_else(|e| die(e));
+    let config::CompiledRoute {
+        router: first,
+        document: initial_document,
+        ..
+    } = initial.route;
+    let first = {
+        let graph_state = graph.lock().unwrap();
+        apply_graph_policies(first, &graph_state, graph_mode)
+    };
     check_outbounds(&first, &outbounds).unwrap_or_else(|e| die(e));
     print_rule_diagnostics(&first);
-    let sub = cfg.effective_subscription().unwrap_or_else(|e| die(e));
-    let subscriptions = if sub.is_some() || cfg.admin_listen.is_some() {
-        Some(
-            subscription::Manager::start(&mut outbounds, sub, cfg.admin_token_file.as_deref())
-                .unwrap_or_else(|e| die(e)),
-        )
-    } else {
-        None
-    };
     let router = Live::with_history(
         first,
         cfg.reload_history.map_or(8, std::num::NonZeroUsize::get),
     );
+    router.set_flow_revoker(|| {
+        rpc_net::stats::close_all();
+    });
+    let sub = cfg.effective_subscription().unwrap_or_else(|e| die(e));
+    strict_runtime::prepare(&cfg, &mut outbounds, initial_document.as_ref())
+        .unwrap_or_else(|error| die(error));
+    let subscriptions = if sub.is_some() || cfg.admin_listen.is_some() {
+        Some(
+            subscription::Manager::start(
+                &mut outbounds,
+                sub,
+                cfg.admin_token_file.as_deref(),
+                router.clone(),
+            )
+            .unwrap_or_else(|e| die(e)),
+        )
+    } else {
+        outbounds.validate_groups().unwrap_or_else(|e| die(e));
+        check_outbounds(&router.get(), &outbounds).unwrap_or_else(|e| die(e));
+        None
+    };
+    outbounds.bind_rule_groups(&router.get());
+    rpc_net::serve::start_health_monitor(outbounds.clone()).unwrap_or_else(|error| die(error));
+    let telemetry_outbounds = outbounds.clone();
+    rpc_net::stats::set_traffic_observer(move |chain, finished, bytes, elapsed| {
+        telemetry_outbounds.record_traffic(chain, finished, bytes, elapsed);
+    });
+    strict_runtime::start_monitor(cfg.clone(), outbounds.clone(), initial_document)
+        .unwrap_or_else(|error| die(error));
     let reload_capacity = cfg.reload_history.map_or(8, std::num::NonZeroUsize::get);
     let mut config_history = std::collections::VecDeque::new();
     for (name, o) in outbounds.named.iter() {
@@ -214,8 +301,10 @@ fn serve(args: &[String]) {
                 .map(|(name, behavior, format, _)| (name.clone(), behavior.clone(), format.clone()))
                 .collect(),
         )
-        .with_intel(adaptive.clone(), kb.clone(), cfg.kb_file.clone());
-        state.subscriptions = subscriptions;
+        .with_intel(adaptive.clone(), kb.clone(), cfg.kb_file.clone())
+        .with_domain_graph(graph.clone(), cfg.domain_graph_file.clone(), graph_mode);
+        state.subscriptions = subscriptions.clone();
+        state.policy_config = Some(cfg.clone());
         state.releases = releases::Checker::start();
         let state = Arc::new(state);
         api::attach_learning(&state);
@@ -264,6 +353,11 @@ fn serve(args: &[String]) {
             == rpc_dns::server::ProxyMode::RealIp)
             .then(|| Arc::new(rpc_dns::server::IpSetProxySets::default()) as Arc<_>);
         let dns = Arc::new(DnsConfig {
+            interface: cfg
+                .dns_interface
+                .as_ref()
+                .or(cfg.inbound_interface.as_ref())
+                .cloned(),
             upstream,
             fake: store.clone(),
             suffixes,
@@ -272,10 +366,19 @@ fn serve(args: &[String]) {
             upstream_timeout: Duration::from_secs(3),
             proxy_mode,
             proxy_sets,
+            strict_dns: cfg.strict_dns_server.as_ref().map(|server| {
+                let server: std::net::SocketAddr = server.parse().unwrap();
+                let outbounds = outbounds.clone();
+                Arc::new(move |node: &str, packet: &[u8]| {
+                    rpc_net::egress_probe::protected_dns(&outbounds, node, server, packet)
+                }) as Arc<rpc_dns::server::StrictDns>
+            }),
         });
         let (udp, tcp) = rpc_platform::dns_listeners(
             listen.parse().unwrap(),
-            cfg.dns_interface.as_deref(),
+            cfg.dns_interface
+                .as_deref()
+                .or(cfg.inbound_interface.as_deref()),
             mark,
         )
         .unwrap_or_else(|e| die(format!("dns bind {listen}: {e}")));
@@ -295,7 +398,8 @@ fn serve(args: &[String]) {
     if let Some(addr) = &cfg.socks {
         let (fake, router, outbounds) = (fake.clone(), router.clone(), outbounds.clone());
         let auth = proxy_auth.clone();
-        let l = TcpListener::bind(addr).unwrap_or_else(|e| die(format!("socks bind {addr}: {e}")));
+        let l = rpc_platform::proxy_listener(addr.as_str(), cfg.inbound_interface.as_deref())
+            .unwrap_or_else(|e| die(format!("socks bind {addr}: {e}")));
         println!("socks5 on {addr}, mode={mode:?}");
         thread::spawn(move || {
             rpc_net::serve::serve_socks5_auth(
@@ -311,7 +415,8 @@ fn serve(args: &[String]) {
     }
     if let Some(addr) = &cfg.http {
         let (fake, router, outbounds) = (fake.clone(), router.clone(), outbounds.clone());
-        let l = TcpListener::bind(addr).unwrap_or_else(|e| die(format!("http bind {addr}: {e}")));
+        let l = rpc_platform::proxy_listener(addr.as_str(), cfg.inbound_interface.as_deref())
+            .unwrap_or_else(|e| die(format!("http bind {addr}: {e}")));
         println!("http proxy on {addr}, mode={mode:?}");
         thread::spawn(move || {
             rpc_net::serve::serve_http(l, mode, fake, router, outbounds, proxy_auth, explicit_limit)
@@ -323,8 +428,9 @@ fn serve(args: &[String]) {
     if let Some(addr) = &cfg.tproxy {
         let sa = addr.parse().unwrap();
         let (fake, router, outbounds) = (fake.clone(), router.clone(), outbounds.clone());
-        let (l, selected) = intercept_listener(sa, prefer_redirect)
-            .unwrap_or_else(|e| die(format!("interception bind {addr}: {e}")));
+        let (l, selected) =
+            intercept_listener_on(sa, prefer_redirect, cfg.inbound_interface.as_deref())
+                .unwrap_or_else(|e| die(format!("interception bind {addr}: {e}")));
         let local = l.local_addr().unwrap_or_else(|e| die(e));
         backend = Some(selected);
         tcp_port = local.port();
@@ -454,12 +560,35 @@ fn serve(args: &[String]) {
             match load()
                 .and_then(|next| {
                     active_cfg.reload_compatibility(&next)?;
-                    let r = next.load_router()?;
-                    Ok((next, r))
+                    let candidate = recovery::load_reload(&next, &outbounds)?;
+                    strict_runtime::validate_reload(&outbounds, candidate.document.as_ref())?;
+                    Ok((next, candidate))
                 })
-                .and_then(|(next, r)| check_outbounds(&r, &outbounds).map(|_| (next, r)))
-            {
-                Ok((next, r)) => {
+                .and_then(|(next, candidate)| {
+                    let config::CompiledRoute {
+                        router: r,
+                        source,
+                        document: _,
+                    } = candidate;
+                    let graph_state = graph.lock().unwrap();
+                    let r = apply_graph_policies(r, &graph_state, graph_mode);
+                    if router.get().has_egress_rules() || r.has_egress_rules() {
+                        rpc_net::stats::close_all();
+                    }
+                    outbounds.bind_rule_groups(&r);
+                    if let Some(manager) = &subscriptions {
+                        manager.replace_router_persisted(r, || {
+                            recovery::persist_reload(&next, &source)
+                        })?;
+                    } else {
+                        check_outbounds(&r, &outbounds)?;
+                        recovery::persist_reload(&next, &source)?;
+                        router.set(r);
+                    }
+                    Ok(next)
+                }) {
+                Ok(next) => {
+                    let r = router.get();
                     print_rule_diagnostics(&r);
                     println!("reload: {} rules", r.len());
                     if reload_capacity != 0 {
@@ -468,18 +597,24 @@ fn serve(args: &[String]) {
                             config_history.pop_front();
                         }
                     }
-                    router.set(r);
                     active_cfg = next;
                 }
-                Err(e) => println!("reload failed, keeping previous rules: {e}"),
+                Err(e) => {
+                    rpc_route::telemetry::reload_failed();
+                    eprintln!("reload failed, keeping previous rules: {e}");
+                }
             }
         }
         for _ in 0..rpc_platform::take_rollbacks() {
             match router.rollback() {
                 Some(previous) => {
+                    if previous.has_egress_rules() || !outbounds.egress.is_empty() {
+                        rpc_net::stats::close_all();
+                    }
                     if let Some(previous_config) = config_history.pop_back() {
                         active_cfg = previous_config;
                     }
+                    refresh_graph_policies(&router, &graph, graph_mode);
                     println!(
                         "rollback: {} rules, {} versions remaining",
                         previous.len(),
@@ -575,8 +710,9 @@ fn start_udp_tproxy(
     mark: u32,
     outbounds: rpc_net::serve::Outbounds,
 ) -> Result<u16, String> {
-    let sock = rpc_platform::udp::listener(addr.parse().unwrap())
-        .map_err(|e| format!("tproxy-udp bind {addr}: {e}"))?;
+    let sock =
+        rpc_platform::udp::listener_on(addr.parse().unwrap(), cfg.inbound_interface.as_deref())
+            .map_err(|e| format!("tproxy-udp bind {addr}: {e}"))?;
     let local = sock
         .local_addr()
         .map_err(|e| format!("tproxy-udp local address: {e}"))?;
@@ -616,8 +752,56 @@ fn start_udp_tproxy(
     Err("UDP TPROXY is Linux-only".into())
 }
 
-fn check(path: &str) {
-    let c = Config::load(Path::new(path)).unwrap_or_else(|e| die(e));
+fn apply_graph_policies(
+    router: Router,
+    graph: &rpc_intel::graph::DomainDependencyGraph,
+    mode: rpc_intel::graph::GraphMode,
+) -> Router {
+    let policies = graph_policy_actions(&router, graph, mode);
+    router.with_inherited_policies(policies)
+}
+
+fn refresh_graph_policies(
+    router: &Live,
+    graph: &Arc<Mutex<rpc_intel::graph::DomainDependencyGraph>>,
+    mode: rpc_intel::graph::GraphMode,
+) {
+    let graph_state = graph.lock().unwrap();
+    let policies = graph_policy_actions(&router.get(), &graph_state, mode);
+    router.set_inherited_policies(policies);
+}
+
+fn graph_policy_actions(
+    router: &Router,
+    graph: &rpc_intel::graph::DomainDependencyGraph,
+    mode: rpc_intel::graph::GraphMode,
+) -> Vec<(String, rpc_route::Action)> {
+    if mode != rpc_intel::graph::GraphMode::Auto {
+        return Vec::new();
+    }
+    graph
+        .compile_policies(router, Default::default())
+        .policies
+        .into_iter()
+        .map(|(domain, policy)| (domain, policy.action))
+        .collect()
+}
+
+fn check(args: &[String]) {
+    let Some(path) = args.first() else {
+        usage();
+    };
+    let mut c = Config::load(Path::new(path)).unwrap_or_else(|e| die(e));
+    let mut options = args[1..].iter();
+    while let Some(option) = options.next() {
+        let value = options.next().unwrap_or_else(|| usage());
+        match option.as_str() {
+            "--policy-snapshot" | "--policy-recovery-state" => {
+                c.set(&option[2..], value).unwrap_or_else(|e| die(e));
+            }
+            _ => usage(),
+        }
+    }
     c.validate().unwrap_or_else(|e| die(e));
     c.load_proxy_auth().unwrap_or_else(|e| die(e));
     let o = c.load_outbounds().unwrap_or_else(|e| die(e));
@@ -627,10 +811,16 @@ fn check(path: &str) {
     if let Some(listen) = &c.admin_listen {
         load_admin_security(&c, listen).unwrap_or_else(|e| die(e));
     }
-    let r = c.load_router().unwrap_or_else(|e| die(e));
-    check_outbounds(&r, &o).unwrap_or_else(|e| die(e));
+    let initial = recovery::startup(&c, &o).unwrap_or_else(|e| die(e));
+    let recovered = initial.recovered;
+    let r = initial.route.router;
     print_rule_diagnostics(&r);
-    println!("ok: {} rules, {} outbounds", r.len(), o.named.len());
+    println!(
+        "ok: {} rules, {} outbounds, recovery={}",
+        r.len(),
+        o.named.len(),
+        if recovered { "recovered" } else { "current" }
+    );
 }
 
 fn print_rule_diagnostics(router: &rpc_route::Router) {

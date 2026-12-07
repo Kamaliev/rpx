@@ -67,9 +67,14 @@ def test(binary):
         proxy_config.write_text(
             f"socks 127.0.0.1:{proxied}\n"
             f"outbound edge socks5://127.0.0.1:{direct}\n"
+            "proxy-group transport select edge\n"
+            "proxy-group media fallback transport\n"
+            "proxy-group local select DIRECT\n"
             "rules rules.txt\n"
         )
-        (path / "rules.txt").write_text("DOMAIN,127.0.0.1,edge\nMATCH,DIRECT\n")
+        (path / "rules.txt").write_text(
+            "AND,((DOMAIN,127.0.0.1),(NETWORK,udp)),media\nMATCH,local\n"
+        )
         port = struct.pack("!H", origin.getsockname()[1])
         target = b"\x01\x7f\0\0\x01" + port
         domain = b"\x03\x09127.0.0.1" + port
@@ -103,7 +108,7 @@ def test(binary):
                 pass
             else:
                 raise AssertionError("closed association still relays UDP")
-    print("SOCKS5 UDP DIRECT and outbound relay passed, including source binding and TCP lifetime")
+    print("SOCKS5 UDP nested outbound and DIRECT groups passed, including source binding and TCP lifetime")
 
 
 if __name__ == "__main__":

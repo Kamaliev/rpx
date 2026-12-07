@@ -8,6 +8,7 @@ const PATHS: Record<string, string> = {
   "fake-ip": "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18",
   learning: "M12 3l9 5-9 5-9-5zM7 11v5c3 2 7 2 10 0v-5",
   discovery: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4",
+  "domain-graph": "M6 6h4v4H6zM14 14h4v4h-4zM16 8v3a3 3 0 0 1-3 3h-1M8 10v4a2 2 0 0 0 2 2h4",
   system: "M6 6h12v12H6zM9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4",
   updates: "M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5",
   settings: "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM19 12l2-1-1-3-2 .3-1.3-1.3L17 5l-3-1-1 2h-2L10 4 7 5l.3 2L6 8.3 4 8l-1 3 2 1v0l-2 1 1 3 2-.3 1.3 1.3L7 19l3 1 1-2h2l1 2 3-1-.3-2 1.3-1.3 2 .3 1-3z",

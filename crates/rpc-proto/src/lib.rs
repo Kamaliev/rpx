@@ -620,7 +620,19 @@ pub struct XudpConn {
 }
 
 impl XudpConn {
-    pub fn relay(mut self, mut client: std::os::unix::net::UnixStream) -> io::Result<()> {
+    pub fn relay(self, client: std::os::unix::net::UnixStream) -> io::Result<()> {
+        self.relay_guarded(client, || Ok(()))
+    }
+
+    /// Holds the supplied admission token while each outbound datagram is written.
+    pub fn relay_guarded<F, G>(
+        mut self,
+        mut client: std::os::unix::net::UnixStream,
+        mut admit: F,
+    ) -> io::Result<()>
+    where
+        F: FnMut() -> io::Result<G>,
+    {
         let mut buf = [0u8; 65_535];
         loop {
             let ready = rpc_platform::poll_readable2(&client, &self.outer.tcp)?;
@@ -643,6 +655,7 @@ impl XudpConn {
                             let mut wire = self.header.take().unwrap_or_default();
                             wire.extend_from_slice(&(len as u16).to_be_bytes());
                             wire.extend_from_slice(&packet);
+                            let _admission = admit()?;
                             self.outer.send(&wire)?;
                         }
                     }

@@ -12,15 +12,27 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
+mod conditions;
+mod context;
+use conditions::{Condition, Operator, RuleSpec};
+pub use conditions::{ConditionStatus, ExplainCondition};
 mod sources;
 pub use sources::{RuleReferences, Sources};
+mod egress;
+mod index;
+#[cfg(test)]
+mod policy_tests;
+pub mod telemetry;
+pub use egress::{EgressRule, MatchExpression, PolicyRule};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Direct,
     Reject,
-    Outbound(String),
+    Drop,
+    Outbound(Arc<str>),
+    Strict(String),
 }
 
 impl Action {
@@ -28,7 +40,18 @@ impl Action {
         match s.trim().to_ascii_uppercase().as_str() {
             "DIRECT" => Action::Direct,
             "REJECT" => Action::Reject,
-            _ => Action::Outbound(s.trim().to_string()),
+            "DROP" => Action::Drop,
+            _ => Action::Outbound(s.trim().into()),
+        }
+    }
+
+    /// A top-level MATCH rule or v2 default must make a terminal local decision.
+    /// Outbound and strict actions remain available on nonterminal rules and device policies.
+    pub fn validate_terminal(&self) -> Result<(), String> {
+        if matches!(self, Self::Direct | Self::Reject) {
+            Ok(())
+        } else {
+            Err("terminal action must be DIRECT or REJECT".into())
         }
     }
 }
@@ -130,9 +153,10 @@ impl Cidr {
         v6 == self.v6 && a & self.mask == self.addr
     }
 
-    fn overlaps(self, other: Cidr) -> bool {
+    fn covers(self, other: Cidr) -> bool {
         self.v6 == other.v6
-            && (self.addr & other.mask == other.addr || other.addr & self.mask == self.addr)
+            && other.mask & self.mask == self.mask
+            && other.addr & self.mask == self.addr
     }
 }
 
@@ -167,10 +191,15 @@ pub struct RouteContext<'a> {
     pub source_port: Option<u16>,
     pub network: Option<&'a str>,
     pub device: Option<&'a str>,
+    pub process_name: Option<&'a str>,
     pub geoip: &'a [String],
     pub geosite: &'a [String],
     pub asn: &'a [u32],
     pub rule_sets: &'a [String],
+    pub device_groups: &'a [String],
+    pub interface: Option<&'a str>,
+    pub service: Option<&'a str>,
+    pub utc_minute: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,13 +209,41 @@ pub struct ExplainStep {
     pub kind: String,
     pub matched: bool,
     pub selected: bool,
+    pub payload: String,
+    pub status: ConditionStatus,
+    pub conditions: Vec<ExplainCondition>,
+    pub bypassed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteExplanation {
     pub action: Action,
     pub selected_rule: Option<usize>,
+    pub source: DecisionSource,
     pub steps: Vec<ExplainStep>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionSource {
+    Rule,
+    Default,
+    DevicePolicy,
+    TemporaryOverride,
+    GraphInherited,
+    Strict,
+}
+
+impl DecisionSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rule => "rule",
+            Self::Default => "default",
+            Self::DevicePolicy => "device_policy",
+            Self::TemporaryOverride => "temporary_override",
+            Self::GraphInherited => "graph_inherited",
+            Self::Strict => "strict",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,12 +272,34 @@ pub struct RuleSummary {
     pub hits: u64,
 }
 
+type GroupBypass = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Compiled rule set. Exact and suffix rules are hash lookups; keyword and CIDR rules are scanned linearly.
 #[derive(Default)]
 pub struct Router {
+    compile_time: std::time::Duration,
+    admission: Arc<RwLock<bool>>,
+    mandatory: Vec<egress::MandatoryRule>,
+    context_groups: HashMap<String, Vec<String>>,
+    context_interface: Option<Box<str>>,
+    context_services: Vec<(String, CompiledRule)>,
+    needs_time: bool,
+    policy_metadata: Vec<(Box<str>, i32)>,
+    implicit_default: Option<Action>,
+    destination_prefixes: index::PrefixIndex,
+    source_prefixes: index::PrefixIndex,
+    destination_port_index: Option<index::PortIndex>,
+    source_port_index: Option<index::PortIndex>,
+    keyword_index: Option<aho_corasick::AhoCorasick>,
+    logical_exact: HashMap<Box<str>, Vec<usize>>,
+    logical_suffix: HashMap<Box<str>, Vec<usize>>,
     actions: Vec<Action>,
-    #[allow(dead_code)]
     raw: Vec<CompiledRule>,
+    logical: Vec<usize>,
+    geoip_matchers: HashMap<Box<str>, SourceMatcher>,
+    geosite_matchers: HashMap<Box<str>, SourceMatcher>,
+    asn_matchers: HashMap<u32, SourceMatcher>,
+    provider_matchers: HashMap<Box<str>, SourceMatcher>,
     rule_lines: Vec<usize>,
     payloads: Vec<Box<str>>,
     hits: Vec<AtomicUsize>,
@@ -237,11 +316,68 @@ pub struct Router {
     devices: HashMap<Box<str>, Vec<usize>>,
     geoip: HashMap<Box<str>, Vec<usize>>,
     geosite: HashMap<Box<str>, Vec<usize>>,
-    geosite_domains: HashMap<Box<str>, GeoSiteDomains>,
     asns: HashMap<u32, Vec<usize>>,
     rule_sets: HashMap<Box<str>, Vec<usize>>,
     fallback: Option<usize>,
     device_policies: HashMap<Box<str>, Action>,
+    group_bypass: Arc<OnceLock<GroupBypass>>,
+    inherited: HashMap<Box<str>, Action>,
+}
+
+impl Clone for Router {
+    fn clone(&self) -> Self {
+        Self {
+            compile_time: self.compile_time,
+            admission: self.admission.clone(),
+            mandatory: self.mandatory.clone(),
+            context_groups: self.context_groups.clone(),
+            context_interface: self.context_interface.clone(),
+            context_services: self.context_services.clone(),
+            needs_time: self.needs_time,
+            policy_metadata: self.policy_metadata.clone(),
+            implicit_default: self.implicit_default.clone(),
+            destination_prefixes: self.destination_prefixes.clone(),
+            source_prefixes: self.source_prefixes.clone(),
+            destination_port_index: self.destination_port_index.clone(),
+            source_port_index: self.source_port_index.clone(),
+            keyword_index: self.keyword_index.clone(),
+            logical_exact: self.logical_exact.clone(),
+            logical_suffix: self.logical_suffix.clone(),
+            actions: self.actions.clone(),
+            raw: self.raw.clone(),
+            logical: self.logical.clone(),
+            geoip_matchers: self.geoip_matchers.clone(),
+            geosite_matchers: self.geosite_matchers.clone(),
+            asn_matchers: self.asn_matchers.clone(),
+            provider_matchers: self.provider_matchers.clone(),
+            rule_lines: self.rule_lines.clone(),
+            payloads: self.payloads.clone(),
+            hits: self
+                .hits
+                .iter()
+                .map(|hits| AtomicUsize::new(hits.load(Ordering::Relaxed)))
+                .collect(),
+            policy_hits: AtomicUsize::new(self.policy_hits.load(Ordering::Relaxed)),
+            diagnostics: self.diagnostics.clone(),
+            exact: self.exact.clone(),
+            suffix: self.suffix.clone(),
+            keywords: self.keywords.clone(),
+            cidrs: self.cidrs.clone(),
+            source_cidrs: self.source_cidrs.clone(),
+            destination_ports: self.destination_ports.clone(),
+            source_ports: self.source_ports.clone(),
+            networks: self.networks.clone(),
+            devices: self.devices.clone(),
+            geoip: self.geoip.clone(),
+            geosite: self.geosite.clone(),
+            asns: self.asns.clone(),
+            rule_sets: self.rule_sets.clone(),
+            fallback: self.fallback,
+            device_policies: self.device_policies.clone(),
+            group_bypass: self.group_bypass.clone(),
+            inherited: self.inherited.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -264,7 +400,7 @@ impl GeoSiteDomains {
                     domains.suffix.insert(value.clone());
                 }
                 SourceRule::DomainKeyword(value) => domains.keywords.push(value.clone()),
-                SourceRule::Cidr(_) => {}
+                SourceRule::Cidr(_) | SourceRule::Complex(_) => {}
             }
         }
         domains
@@ -286,21 +422,132 @@ impl GeoSiteDomains {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
+struct SourceMatcher {
+    domains: GeoSiteDomains,
+    cidrs: Vec<Cidr>,
+    prefixes: index::PrefixIndex,
+    has_domains: bool,
+    entries: Vec<Condition>,
+}
+
+impl SourceMatcher {
+    fn new(rules: &[sources::SourceRule]) -> Result<Self, String> {
+        let domains = GeoSiteDomains::new(rules);
+        let mut cidrs = Vec::new();
+        let mut has_domains = false;
+        let mut entries = Vec::new();
+        for rule in rules {
+            match rule {
+                sources::SourceRule::Cidr(value) => cidrs.push(
+                    Cidr::parse(value).ok_or_else(|| format!("bad provider CIDR {value:?}"))?,
+                ),
+                sources::SourceRule::Complex(condition) => entries.push(condition.clone()),
+                _ => has_domains = true,
+            }
+        }
+        Ok(Self {
+            domains,
+            prefixes: index::PrefixIndex::from_cidrs(&cidrs),
+            cidrs,
+            has_domains,
+            entries,
+        })
+    }
+
+    fn from_cidrs(values: &[String]) -> Result<Self, String> {
+        let cidrs: Vec<Cidr> = values
+            .iter()
+            .map(|value| Cidr::parse(value).ok_or_else(|| format!("bad source CIDR {value:?}")))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            domains: GeoSiteDomains::default(),
+            prefixes: index::PrefixIndex::from_cidrs(&cidrs),
+            cidrs,
+            has_domains: false,
+            entries: Vec::new(),
+        })
+    }
+
+    fn evaluate_entries(
+        &self,
+        router: &Router,
+        ctx: &RouteContext<'_>,
+        mut trace: Option<&mut Vec<ExplainCondition>>,
+    ) -> ConditionStatus {
+        use ConditionStatus::*;
+        let mut result = self.evaluate(router, ctx);
+        for entry in &self.entries {
+            if result == Matched {
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.push(entry.skipped());
+                    continue;
+                }
+                break;
+            }
+            let mut children = Vec::new();
+            let status = entry
+                .rule
+                .evaluate(router, ctx, trace.is_some().then_some(&mut children));
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.push(ExplainCondition {
+                    kind: entry.rule.name(),
+                    payload: entry.payload.to_string(),
+                    status,
+                    children,
+                });
+            }
+            if status != Missed {
+                result = status;
+            }
+        }
+        result
+    }
+
+    fn evaluate(&self, _router: &Router, context: &RouteContext<'_>) -> ConditionStatus {
+        use ConditionStatus::*;
+        if (self.has_domains
+            && normalized_domain(context.domain).is_some_and(|d| self.domains.contains(&d)))
+            || context.destination_ip.is_some_and(|ip| {
+                if self.cidrs.len() >= 64 {
+                    self.prefixes.lookup(ip).is_some()
+                } else {
+                    self.cidrs.iter().any(|c| c.contains(ip))
+                }
+            })
+        {
+            Matched
+        } else if (self.has_domains && context.domain.is_none())
+            || (!self.cidrs.is_empty() && context.destination_ip.is_none())
+        {
+            MissingData
+        } else {
+            Missed
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 enum CompiledRule {
     Domain(Box<str>),
     DomainSuffix(Box<str>),
     DomainKeyword(Box<str>),
+    DomainRegex(regex::Regex),
+    DeviceGroup(Box<str>),
+    Interface(Box<str>),
+    Service(Box<str>),
+    TimeRange(u16, u16),
     IpCidr(Cidr),
     SourceIpCidr(Cidr),
-    DestinationPort(PortRange),
-    SourcePort(PortRange),
+    DestinationPort(Vec<PortRange>),
+    SourcePort(Vec<PortRange>),
+    ProcessNameRegex(regex::Regex),
     Network(Box<str>),
     Device(Box<str>),
     GeoIp(Box<str>),
     GeoSite(Box<str>),
     Asn(u32),
     RuleSet(Box<str>),
+    Logic(Operator, Vec<Condition>),
     Match,
 }
 
@@ -310,10 +557,16 @@ impl CompiledRule {
             Self::Domain(_) => "DOMAIN",
             Self::DomainSuffix(_) => "DOMAIN-SUFFIX",
             Self::DomainKeyword(_) => "DOMAIN-KEYWORD",
+            Self::DomainRegex(_) => "DOMAIN-REGEX",
+            Self::DeviceGroup(_) => "DEVICE-GROUP",
+            Self::Interface(_) => "INTERFACE",
+            Self::Service(_) => "SERVICE",
+            Self::TimeRange(..) => "TIME-RANGE",
             Self::IpCidr(_) => "IP-CIDR",
             Self::SourceIpCidr(_) => "SRC-IP-CIDR",
             Self::DestinationPort(_) => "DST-PORT",
             Self::SourcePort(_) => "SRC-PORT",
+            Self::ProcessNameRegex(_) => "PROCESS-NAME-REGEX",
             Self::Network(_) => "NETWORK",
             Self::Device(_) => "DEVICE",
             Self::GeoIp(_) => "GEOIP",
@@ -321,6 +574,7 @@ impl CompiledRule {
             Self::Asn(_) => "ASN",
             Self::RuleSet(_) => "RULE-SET",
             Self::Match => "MATCH",
+            Self::Logic(op, _) => op.name(),
         }
     }
 
@@ -341,15 +595,23 @@ impl CompiledRule {
             }
             (Self::DomainKeyword(a), Self::DomainKeyword(b)) => b.as_ref().contains(a.as_ref()),
             (Self::IpCidr(a), Self::IpCidr(b)) | (Self::SourceIpCidr(a), Self::SourceIpCidr(b)) => {
-                a.overlaps(*b)
+                a.covers(*b)
             }
             (Self::DestinationPort(a), Self::DestinationPort(b))
-            | (Self::SourcePort(a), Self::SourcePort(b)) => a.start <= b.start && a.end >= b.end,
+            | (Self::SourcePort(a), Self::SourcePort(b)) => b.iter().all(|wanted| {
+                a.iter()
+                    .any(|range| range.start <= wanted.start && range.end >= wanted.end)
+            }),
             (Self::Network(a), Self::Network(b))
             | (Self::Device(a), Self::Device(b))
+            | (Self::DeviceGroup(a), Self::DeviceGroup(b))
+            | (Self::Interface(a), Self::Interface(b))
+            | (Self::Service(a), Self::Service(b))
             | (Self::GeoIp(a), Self::GeoIp(b))
             | (Self::GeoSite(a), Self::GeoSite(b))
             | (Self::RuleSet(a), Self::RuleSet(b)) => a == b,
+            (Self::DomainRegex(a), Self::DomainRegex(b)) => a.as_str() == b.as_str(),
+            (Self::TimeRange(a, b), Self::TimeRange(c, d)) => a == c && b == d,
             (Self::Asn(a), Self::Asn(b)) => a == b,
             (Self::Match, _) => true,
             _ => false,
@@ -366,19 +628,32 @@ impl CompiledRule {
             | (Self::GeoIp(a), Self::GeoIp(b))
             | (Self::GeoSite(a), Self::GeoSite(b))
             | (Self::RuleSet(a), Self::RuleSet(b)) => a == b,
+            (Self::DeviceGroup(a), Self::DeviceGroup(b))
+            | (Self::Interface(a), Self::Interface(b))
+            | (Self::Service(a), Self::Service(b)) => a == b,
+            (Self::DomainRegex(a), Self::DomainRegex(b)) => a.as_str() == b.as_str(),
+            (Self::TimeRange(a, b), Self::TimeRange(c, d)) => a == c && b == d,
             (Self::IpCidr(a), Self::IpCidr(b)) | (Self::SourceIpCidr(a), Self::SourceIpCidr(b)) => {
                 a == b
             }
             (Self::DestinationPort(a), Self::DestinationPort(b))
             | (Self::SourcePort(a), Self::SourcePort(b)) => a == b,
+            (Self::ProcessNameRegex(a), Self::ProcessNameRegex(b)) => a.as_str() == b.as_str(),
             (Self::Asn(a), Self::Asn(b)) => a == b,
             (Self::Match, Self::Match) => true,
+            (Self::Logic(a, left), Self::Logic(b, right)) => {
+                a == b
+                    && left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right)
+                        .all(|(a, b)| a.rule.same_matcher(&b.rule))
+            }
             _ => false,
         }
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl CompiledRule {
     fn matches(&self, context: &RouteContext<'_>) -> bool {
         match self {
@@ -392,10 +667,38 @@ impl CompiledRule {
             Self::DomainKeyword(value) => {
                 normalized_domain(context.domain).is_some_and(|domain| domain.contains(&**value))
             }
+            Self::DomainRegex(pattern) => {
+                normalized_domain(context.domain).is_some_and(|domain| pattern.is_match(&domain))
+            }
+            Self::DeviceGroup(value) => context
+                .device_groups
+                .iter()
+                .any(|group| group.eq_ignore_ascii_case(value)),
+            Self::Interface(value) => context
+                .interface
+                .is_some_and(|interface| interface.eq_ignore_ascii_case(value)),
+            Self::Service(value) => context
+                .service
+                .is_some_and(|service| service.eq_ignore_ascii_case(value)),
+            Self::TimeRange(start, end) => context.utc_minute.is_some_and(|minute| {
+                minute < 1440
+                    && if start <= end {
+                        *start <= minute && minute <= *end
+                    } else {
+                        minute >= *start || minute <= *end
+                    }
+            }),
             Self::IpCidr(cidr) => context.destination_ip.is_some_and(|ip| cidr.contains(ip)),
             Self::SourceIpCidr(cidr) => context.source_ip.is_some_and(|ip| cidr.contains(ip)),
-            Self::DestinationPort(range) => range.contains(context.destination_port),
-            Self::SourcePort(range) => range.contains(context.source_port),
+            Self::DestinationPort(ranges) => ranges
+                .iter()
+                .any(|range| range.contains(context.destination_port)),
+            Self::SourcePort(ranges) => ranges
+                .iter()
+                .any(|range| range.contains(context.source_port)),
+            Self::ProcessNameRegex(pattern) => context
+                .process_name
+                .is_some_and(|name| pattern.is_match(name)),
             Self::Network(value) => context
                 .network
                 .is_some_and(|network| network.eq_ignore_ascii_case(value)),
@@ -416,13 +719,21 @@ impl CompiledRule {
                 .iter()
                 .any(|tag| tag.eq_ignore_ascii_case(value)),
             Self::Match => true,
+            Self::Logic(..) => false,
         }
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn normalized_domain(domain: Option<&str>) -> Option<String> {
-    domain.map(|domain| domain.trim_end_matches('.').to_ascii_lowercase())
+fn normalized_domain(domain: Option<&str>) -> Option<std::borrow::Cow<'_, str>> {
+    domain.map(|domain| normalized_identifier(domain.trim_end_matches('.')))
+}
+
+fn normalized_identifier(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(value.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
 }
 
 impl Router {
@@ -448,128 +759,192 @@ impl Router {
     }
 
     pub fn parse_with_sources(text: &str, sources: &Sources) -> Result<Router, ParseError> {
-        let mut r = Router::default();
-        for (i, raw) in text.lines().enumerate() {
-            let line = raw.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
-                continue;
-            }
+        Self::compile(RuleSpec::parse(text)?, sources)
+    }
+
+    pub fn parse_with_loader(
+        text: &str,
+        load: impl FnOnce(&RuleReferences) -> Result<Sources, String>,
+    ) -> Result<Router, String> {
+        let specs = RuleSpec::parse(text).map_err(|error| error.to_string())?;
+        let mut refs = RuleReferences::default();
+        for spec in &specs {
+            spec.condition
+                .references(&mut refs, &format!("rules line {}", spec.line));
+        }
+        let sources = load(&refs)?;
+        Self::compile(specs, &sources).map_err(|error| error.to_string())
+    }
+
+    fn compile(specs: Vec<RuleSpec<'_>>, sources: &Sources) -> Result<Self, ParseError> {
+        let started = std::time::Instant::now();
+        let mut router = Self::default();
+        let mut action_cache = HashMap::<&str, Action>::new();
+        for spec in specs {
             let err = |msg: &str| ParseError {
-                line: i + 1,
-                msg: msg.to_string(),
+                line: spec.line,
+                msg: msg.into(),
             };
-            let parts: Vec<&str> = line.split(',').map(str::trim).collect();
-            let kind = parts[0].to_ascii_uppercase();
-            let idx = r.actions.len();
-            let (value, action) = match (kind.as_str(), parts.len()) {
-                ("MATCH", 2) => ("", parts[1]),
-                ("MATCH", _) => return Err(err("MATCH takes one argument: the action")),
-                (_, 3) => (parts[1], parts[2]),
-                _ => return Err(err("expected TYPE,VALUE,ACTION")),
-            };
-            if action.is_empty() || (kind != "MATCH" && value.is_empty()) {
-                return Err(err("empty value or action"));
+            let rule = spec.condition.compile().map_err(|msg| err(&msg))?;
+            router
+                .prepare_source_matchers(&rule, sources)
+                .map_err(|msg| err(&msg))?;
+            let action = action_cache
+                .entry(spec.action)
+                .or_insert_with(|| Action::parse(spec.action))
+                .clone();
+            if matches!(&rule, CompiledRule::Match) {
+                action.validate_terminal().map_err(|msg| err(&msg))?;
             }
-            let lower = value.trim_matches('.').to_ascii_lowercase();
-            let compiled = match kind.as_str() {
-                "DOMAIN" => {
-                    r.exact.entry(lower.into()).or_insert(idx);
-                    CompiledRule::Domain(value.trim_matches('.').to_ascii_lowercase().into())
+            let idx = router.actions.len();
+            match &rule {
+                CompiledRule::Domain(key) => {
+                    router.exact.entry(key.clone()).or_insert(idx);
                 }
-                "DOMAIN-SUFFIX" => {
-                    r.suffix.entry(lower.clone().into()).or_insert(idx);
-                    CompiledRule::DomainSuffix(lower.into())
+                CompiledRule::DomainSuffix(key) => {
+                    router.suffix.entry(key.clone()).or_insert(idx);
                 }
-                "DOMAIN-KEYWORD" => {
-                    r.keywords.push((lower.clone().into(), idx));
-                    CompiledRule::DomainKeyword(lower.into())
-                }
-                "IP-CIDR" | "IP-CIDR6" => {
-                    let cidr = Cidr::parse(value).ok_or_else(|| err("bad CIDR"))?;
-                    r.cidrs.push((cidr, idx));
-                    CompiledRule::IpCidr(cidr)
-                }
-                "SRC-IP-CIDR" | "SRC-IP-CIDR6" => {
-                    let cidr = Cidr::parse(value).ok_or_else(|| err("bad source CIDR"))?;
-                    r.source_cidrs.push((cidr, idx));
-                    CompiledRule::SourceIpCidr(cidr)
-                }
-                "DST-PORT" | "PORT" => {
-                    let range =
-                        PortRange::parse(value).ok_or_else(|| err("bad destination port"))?;
-                    r.destination_ports.push((range, idx));
-                    CompiledRule::DestinationPort(range)
-                }
-                "SRC-PORT" => {
-                    let range = PortRange::parse(value).ok_or_else(|| err("bad source port"))?;
-                    r.source_ports.push((range, idx));
-                    CompiledRule::SourcePort(range)
-                }
-                "NETWORK" => {
-                    Self::insert_index(&mut r.networks, &lower, idx);
-                    CompiledRule::Network(lower.into())
-                }
-                "DEVICE" => {
-                    Self::insert_index(&mut r.devices, &lower, idx);
-                    CompiledRule::Device(lower.into())
-                }
-                "GEOIP" => {
-                    Self::insert_index(&mut r.geoip, &lower, idx);
-                    for value in sources.geoip.get(&lower).into_iter().flatten() {
-                        let cidr = Cidr::parse(value)
-                            .ok_or_else(|| err(&format!("bad CIDR in GEOIP {value:?}")))?;
-                        r.cidrs.push((cidr, idx));
+                CompiledRule::DomainKeyword(key) => router.keywords.push((key.clone(), idx)),
+                CompiledRule::IpCidr(cidr) => router.cidrs.push((*cidr, idx)),
+                CompiledRule::SourceIpCidr(cidr) => router.source_cidrs.push((*cidr, idx)),
+                CompiledRule::DestinationPort(ranges) => router
+                    .destination_ports
+                    .extend(ranges.iter().map(|range| (*range, idx))),
+                CompiledRule::SourcePort(ranges) => router
+                    .source_ports
+                    .extend(ranges.iter().map(|range| (*range, idx))),
+                CompiledRule::Network(key) => Self::insert_index(&mut router.networks, key, idx),
+                CompiledRule::Device(key) => Self::insert_index(&mut router.devices, key, idx),
+                CompiledRule::GeoIp(key) => {
+                    Self::insert_index(&mut router.geoip, key, idx);
+                    if let Some(matcher) = router.geoip_matchers.get(key) {
+                        router
+                            .cidrs
+                            .extend(matcher.cidrs.iter().map(|cidr| (*cidr, idx)));
                     }
-                    CompiledRule::GeoIp(lower.into())
                 }
-                "GEOSITE" => {
-                    Self::insert_index(&mut r.geosite, &lower, idx);
-                    let rules = sources.geosite.get(&lower).map_or(&[][..], Vec::as_slice);
-                    r.geosite_domains
-                        .entry(lower.as_str().into())
-                        .or_insert_with(|| GeoSiteDomains::new(rules));
-                    Self::expand_source_rules(&mut r, rules.iter(), idx, &err)?;
-                    CompiledRule::GeoSite(lower.into())
-                }
-                "ASN" => {
-                    let upper = value.to_ascii_uppercase();
-                    let asn = upper
-                        .strip_prefix("AS")
-                        .unwrap_or(value)
-                        .parse()
-                        .map_err(|_| err("bad ASN"))?;
-                    r.asns.entry(asn).or_default().push(idx);
-                    for value in sources.geoip.get(&format!("as{asn}")).into_iter().flatten() {
-                        let cidr = Cidr::parse(value)
-                            .ok_or_else(|| err(&format!("bad CIDR in ASN {value:?}")))?;
-                        r.cidrs.push((cidr, idx));
+                CompiledRule::Asn(asn) => {
+                    router.asns.entry(*asn).or_default().push(idx);
+                    if let Some(matcher) = router.asn_matchers.get(asn) {
+                        router
+                            .cidrs
+                            .extend(matcher.cidrs.iter().map(|cidr| (*cidr, idx)));
                     }
-                    CompiledRule::Asn(asn)
                 }
-                "RULE-SET" => {
-                    Self::insert_index(&mut r.rule_sets, &lower, idx);
+                CompiledRule::GeoSite(key) => {
+                    Self::insert_index(&mut router.geosite, key, idx);
                     Self::expand_source_rules(
-                        &mut r,
-                        sources.rule_sets.get(&lower).into_iter().flatten(),
+                        &mut router,
+                        sources.geosite.get(key.as_ref()).into_iter().flatten(),
                         idx,
                         &err,
                     )?;
-                    CompiledRule::RuleSet(lower.into())
                 }
-                "MATCH" => {
-                    r.fallback.get_or_insert(idx);
-                    CompiledRule::Match
+                CompiledRule::RuleSet(key) => {
+                    if router.provider_matchers.contains_key(key) {
+                        router.logical.push(idx);
+                    } else {
+                        Self::insert_index(&mut router.rule_sets, key, idx);
+                    }
                 }
-                _ => return Err(err("unknown rule type")),
-            };
-            r.raw.push(compiled);
-            r.rule_lines.push(i + 1);
-            r.payloads.push(value.into());
-            r.hits.push(AtomicUsize::new(0));
-            r.actions.push(Action::parse(action));
+                CompiledRule::Match => {
+                    router.fallback.get_or_insert(idx);
+                }
+                CompiledRule::Logic(..)
+                | CompiledRule::ProcessNameRegex(_)
+                | CompiledRule::DomainRegex(_)
+                | CompiledRule::DeviceGroup(_)
+                | CompiledRule::Interface(_)
+                | CompiledRule::Service(_)
+                | CompiledRule::TimeRange(..) => {
+                    if let Some((suffix, domain)) = rule.domain_anchor() {
+                        let index = if suffix {
+                            &mut router.logical_suffix
+                        } else {
+                            &mut router.logical_exact
+                        };
+                        index.entry(domain.into()).or_default().push(idx);
+                    } else {
+                        router.logical.push(idx);
+                    }
+                }
+            }
+            router.raw.push(rule);
+            router.rule_lines.push(spec.line);
+            router.payloads.push(spec.condition.display_payload());
+            router.hits.push(AtomicUsize::new(0));
+            router.actions.push(action);
         }
-        r.analyze_conflicts();
-        Ok(r)
+        router.destination_prefixes = index::PrefixIndex::from_entries(&router.cidrs);
+        router.source_prefixes = index::PrefixIndex::from_entries(&router.source_cidrs);
+        if router.destination_ports.len() >= 64 {
+            router.destination_port_index =
+                Some(index::PortIndex::from_entries(&router.destination_ports));
+        }
+        if router.source_ports.len() >= 64 {
+            router.source_port_index = Some(index::PortIndex::from_entries(&router.source_ports));
+        }
+        if router.keywords.len() >= 32 {
+            router.keyword_index = Some(
+                aho_corasick::AhoCorasickBuilder::new()
+                    .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
+                    .build(router.keywords.iter().map(|(keyword, _)| keyword.as_ref()))
+                    .map_err(|error| ParseError {
+                        line: 0,
+                        msg: error.to_string(),
+                    })?,
+            );
+        }
+        router.needs_time = router.raw.iter().any(CompiledRule::uses_time);
+        router.indexed_diagnostics();
+        router.compile_time = started.elapsed();
+        Ok(router)
+    }
+
+    fn prepare_source_matchers(
+        &mut self,
+        rule: &CompiledRule,
+        sources: &Sources,
+    ) -> Result<(), String> {
+        match rule {
+            CompiledRule::Logic(op, children) => {
+                for (i, child) in children.iter().enumerate() {
+                    self.prepare_source_matchers(&child.rule, sources)
+                        .map_err(|error| format!("{} condition {}: {error}", op.name(), i + 1))?;
+                }
+            }
+            CompiledRule::GeoIp(key) if !self.geoip_matchers.contains_key(key) => {
+                if let Some(values) = sources.geoip.get(key.as_ref()) {
+                    self.geoip_matchers
+                        .insert(key.clone(), SourceMatcher::from_cidrs(values)?);
+                }
+            }
+            CompiledRule::Asn(asn) if !self.asn_matchers.contains_key(asn) => {
+                if let Some(values) = sources.geoip.get(&format!("as{asn}")) {
+                    self.asn_matchers
+                        .insert(*asn, SourceMatcher::from_cidrs(values)?);
+                }
+            }
+            CompiledRule::RuleSet(key) if !self.provider_matchers.contains_key(key) => {
+                if let Some(rules) = sources.rule_sets.get(key.as_ref()) {
+                    self.provider_matchers
+                        .insert(key.clone(), SourceMatcher::new(rules)?);
+                    for entry in rules {
+                        if let sources::SourceRule::Complex(condition) = entry {
+                            self.prepare_source_matchers(&condition.rule, sources)?;
+                        }
+                    }
+                }
+            }
+            CompiledRule::GeoSite(key) if !self.geosite_matchers.contains_key(key) => {
+                if let Some(rules) = sources.geosite.get(key.as_ref()) {
+                    self.geosite_matchers
+                        .insert(key.clone(), SourceMatcher::new(rules)?);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn expand_source_rules<'a>(
@@ -594,6 +969,7 @@ impl Router {
                         .ok_or_else(|| err(&format!("bad provider CIDR {value:?}")))?;
                     router.cidrs.push((cidr, index));
                 }
+                sources::SourceRule::Complex(_) => {}
             }
         }
         Ok(())
@@ -617,14 +993,29 @@ impl Router {
         self.actions
             .iter()
             .chain(self.device_policies.values())
+            .chain(self.implicit_default.iter())
             .filter_map(|a| match a {
-                Action::Outbound(n) => Some(n.as_str()),
+                Action::Outbound(n) => Some(n.as_ref()),
                 _ => None,
             })
     }
 
     pub fn len(&self) -> usize {
         self.actions.len()
+    }
+
+    pub fn compile_time(&self) -> std::time::Duration {
+        self.compile_time
+    }
+
+    pub fn mandatory_len(&self) -> usize {
+        self.mandatory.len()
+    }
+
+    pub fn policy_metadata(&self, index: usize) -> Option<(&str, i32)> {
+        self.policy_metadata
+            .get(index)
+            .map(|(id, priority)| (id.as_ref(), *priority))
     }
 
     pub fn diagnostics(&self) -> &[RuleDiagnostic] {
@@ -664,33 +1055,72 @@ impl Router {
         self.actions.is_empty()
     }
 
-    fn pick(&self, best: Option<usize>) -> Action {
-        best.or(self.fallback)
-            .map_or(Action::Direct, |i| self.actions[i].clone())
-    }
-
     pub fn route_domain(&self, name: &str) -> Action {
-        self.domain_rule(name)
-            .unwrap_or_else(|| self.default_action())
-            .clone()
+        self.classify(&RouteContext {
+            domain: Some(name),
+            ..RouteContext::default()
+        })
+        .0
     }
 
     pub fn domain_rule(&self, name: &str) -> Option<&Action> {
-        self.domain_match(name).map(|i| &self.actions[i])
+        let indexed = self.domain_match(name);
+        let context = RouteContext {
+            domain: Some(name),
+            ..RouteContext::default()
+        };
+        let logical = self.logical.iter().copied().find(|&index| {
+            self.uses_domain_rule(index)
+                && self.raw[index].evaluate(self, &context, None) == ConditionStatus::Matched
+        });
+        indexed
+            .into_iter()
+            .chain(logical)
+            .chain(self.anchored_domain_match(&context))
+            .filter(|&i| self.fallback.is_none_or(|fallback| i < fallback))
+            .min()
+            .map(|i| &self.actions[i])
+    }
+
+    /// Replaces the precompiled graph-derived policy table. Explicit rules remain authoritative.
+    pub fn with_inherited_policies(
+        mut self,
+        policies: impl IntoIterator<Item = (String, Action)>,
+    ) -> Self {
+        self.inherited = policies
+            .into_iter()
+            .map(|(domain, action)| {
+                (
+                    domain
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase()
+                        .into_boxed_str(),
+                    action,
+                )
+            })
+            .collect();
+        self
     }
 
     pub fn default_action(&self) -> &Action {
-        self.fallback.map_or(&Action::Direct, |i| &self.actions[i])
+        self.raw
+            .iter()
+            .zip(&self.actions)
+            .find_map(|(rule, action)| {
+                (matches!(rule, CompiledRule::Match) && !self.bypasses_rule(action))
+                    .then_some(action)
+            })
+            .unwrap_or(self.implicit_default.as_ref().unwrap_or(&Action::Direct))
     }
 
     fn domain_match(&self, name: &str) -> Option<usize> {
-        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        let name = normalized_domain(Some(name)).unwrap();
         let mut best: Option<usize> = None;
         let mut take = |i: usize| best = Some(best.map_or(i, |b| b.min(i)));
-        if let Some(&i) = self.exact.get(name.as_str()) {
+        if let Some(&i) = self.exact.get(name.as_ref()) {
             take(i);
         }
-        let mut rest = name.as_str();
+        let mut rest = name.as_ref();
         loop {
             if let Some(&i) = self.suffix.get(rest) {
                 take(i);
@@ -700,9 +1130,15 @@ impl Router {
                 None => break,
             }
         }
-        for (k, i) in &self.keywords {
-            if name.contains(&**k) {
-                take(*i);
+        if let Some(index) = &self.keyword_index {
+            for matched in index.find_overlapping_iter(name.as_bytes()) {
+                take(self.keywords[matched.pattern().as_usize()].1);
+            }
+        } else {
+            for (k, i) in &self.keywords {
+                if name.contains(&**k) {
+                    take(*i);
+                }
             }
         }
         best
@@ -713,13 +1149,16 @@ impl Router {
     pub fn domains_under(&self, site: &str, limit: usize) -> Vec<String> {
         let site = site.trim_matches('.').to_ascii_lowercase();
         let below = format!(".{site}");
-        let mut found: Vec<String> = self
-            .exact
-            .keys()
-            .chain(self.suffix.keys())
-            .filter(|name| name.as_ref() == site || name.ends_with(&below))
-            .map(|name| name.to_string())
-            .collect();
+        let mut found: Vec<String> =
+            self.exact
+                .keys()
+                .chain(self.suffix.keys())
+                .chain(self.provider_matchers.values().flat_map(|matcher| {
+                    matcher.domains.exact.iter().chain(&matcher.domains.suffix)
+                }))
+                .filter(|name| name.as_ref() == site || name.ends_with(&below))
+                .map(|name| name.to_string())
+                .collect();
         found.sort();
         found.dedup();
         found.truncate(limit);
@@ -728,138 +1167,269 @@ impl Router {
 
     /// Category membership before rule precedence, including category rules shadowed by earlier rules.
     pub fn geosite_contains(&self, category: &str, domain: &str) -> bool {
-        self.geosite_domains
+        self.geosite_matchers
             .get(category)
-            .is_some_and(|domains| domains.contains(domain))
+            .is_some_and(|matcher| matcher.domains.contains(domain))
     }
 
     pub fn route_ip(&self, ip: IpAddr) -> Action {
-        self.pick(self.ip_match(ip))
+        self.classify(&RouteContext {
+            destination_ip: Some(ip),
+            ..RouteContext::default()
+        })
+        .0
     }
 
     /// Routes a new connection and counts the hit for the rule (or policy) that decided it.
     pub fn route(&self, context: &RouteContext<'_>) -> Action {
-        let (action, rule) = self.classify(context);
-        match rule {
-            Some(index) => {
-                if let Some(hits) = self.hits.get(index) {
-                    hits.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            None if self.device_policy(context).is_some() => {
-                self.policy_hits.fetch_add(1, Ordering::Relaxed);
-            }
-            None => {}
+        let started = telemetry::begin();
+        let (action, rule, source) = self.classify_with_source(context);
+        telemetry::finish(
+            started,
+            source == DecisionSource::Strict && matches!(action, Action::Reject | Action::Drop),
+        );
+        if let Some(index) = rule {
+            self.hits[index].fetch_add(1, Ordering::Relaxed);
+        } else if matches!(
+            source,
+            DecisionSource::DevicePolicy
+                | DecisionSource::TemporaryOverride
+                | DecisionSource::GraphInherited
+        ) {
+            self.policy_hits.fetch_add(1, Ordering::Relaxed);
         }
         action
     }
 
-    /// Like [`Router::route`] but without counting, and also returns the deciding rule index.
-    /// `None` means a device policy or temporary override decided, or no rule matched.
+    /// Like [`Router::route`] without counting. Returns the deciding rule index, when applicable.
     pub fn classify(&self, context: &RouteContext<'_>) -> (Action, Option<usize>) {
-        if let Some(action) = self.device_policy(context) {
-            return (action, None);
-        }
-        let best = self.compiled_match(context).or(self.fallback);
-        (self.pick(best), best)
+        let (action, rule, _) = self.classify_with_source(context);
+        (action, rule)
     }
 
-    fn device_policy(&self, context: &RouteContext<'_>) -> Option<Action> {
-        context.device.and_then(|device| {
-            temporary::lookup(device).or_else(|| {
-                self.device_policies
-                    .get(&*device.to_ascii_lowercase())
-                    .cloned()
-            })
+    pub fn set_group_bypass(&self, bypass: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        let _ = self.group_bypass.set(Box::new(bypass));
+    }
+
+    fn bypasses_rule(&self, action: &Action) -> bool {
+        matches!(action, Action::Outbound(name) if name.eq_ignore_ascii_case("PASS")
+            || self.group_bypass.get().is_some_and(|bypass| bypass(name)))
+    }
+
+    pub fn classify_with_source(
+        &self,
+        context: &RouteContext<'_>,
+    ) -> (Action, Option<usize>, DecisionSource) {
+        self.with_context(context, |context| self.classify_prepared(context))
+    }
+
+    fn classify_prepared(
+        &self,
+        context: &RouteContext<'_>,
+    ) -> (Action, Option<usize>, DecisionSource) {
+        if let Some(decision) = self.mandatory_decision(context) {
+            return (decision.action, None, DecisionSource::Strict);
+        }
+        if let Some((action, source)) = self.device_policy(context)
+            && !self.bypasses_rule(&action)
+        {
+            return (action, None, source);
+        }
+
+        let first = self.compiled_match(context);
+        let fallback = self.fallback.unwrap_or(self.raw.len());
+        if let Some(index) = first {
+            if self.fallback != Some(index) && !self.bypasses_rule(&self.actions[index]) {
+                return (
+                    self.actions[index].clone(),
+                    Some(index),
+                    DecisionSource::Rule,
+                );
+            }
+
+            let end = if self.fallback == Some(index) {
+                index
+            } else {
+                fallback
+            };
+            if let Some(next) = ((index + 1)..end).find(|&next| {
+                self.raw[next].evaluate(self, context, None) == ConditionStatus::Matched
+                    && !self.bypasses_rule(&self.actions[next])
+            }) {
+                return (self.actions[next].clone(), Some(next), DecisionSource::Rule);
+            }
+        }
+
+        if let Some(action) = self.inherited_policy(context)
+            && !self.bypasses_rule(&action)
+        {
+            return (action, None, DecisionSource::GraphInherited);
+        }
+
+        if let Some(index) = self.fallback {
+            if !self.bypasses_rule(&self.actions[index]) {
+                return (
+                    self.actions[index].clone(),
+                    Some(index),
+                    DecisionSource::Rule,
+                );
+            }
+            if let Some(next) = ((index + 1)..self.raw.len()).find(|&next| {
+                self.raw[next].evaluate(self, context, None) == ConditionStatus::Matched
+                    && !self.bypasses_rule(&self.actions[next])
+            }) {
+                return (self.actions[next].clone(), Some(next), DecisionSource::Rule);
+            }
+        }
+
+        (
+            self.implicit_default.clone().unwrap_or(Action::Direct),
+            None,
+            DecisionSource::Default,
+        )
+    }
+
+    fn device_policy(&self, context: &RouteContext<'_>) -> Option<(Action, DecisionSource)> {
+        let device = context.device?;
+        if let Some(action) = temporary::lookup(device) {
+            return Some((action, DecisionSource::TemporaryOverride));
+        }
+        self.device_policies
+            .get(&*device.to_ascii_lowercase())
+            .cloned()
+            .map(|action| (action, DecisionSource::DevicePolicy))
+    }
+
+    fn inherited_policy(&self, context: &RouteContext<'_>) -> Option<Action> {
+        context.domain.and_then(|domain| {
+            self.inherited
+                .get(domain.trim_end_matches('.').to_ascii_lowercase().as_str())
+                .cloned()
         })
     }
 
+    fn inherited_explanation(
+        &self,
+        action: Action,
+        context: &RouteContext<'_>,
+    ) -> RouteExplanation {
+        RouteExplanation {
+            action,
+            selected_rule: None,
+            source: DecisionSource::GraphInherited,
+            steps: vec![ExplainStep {
+                rule_index: 0,
+                line: 0,
+                kind: "GRAPH-INHERITED".into(),
+                payload: context.domain.unwrap_or_default().into(),
+                matched: true,
+                selected: true,
+                status: ConditionStatus::Matched,
+                conditions: Vec::new(),
+                bypassed: false,
+            }],
+        }
+    }
+
     pub fn route_explain(&self, context: &RouteContext<'_>) -> RouteExplanation {
-        if let Some(action) = context.device.and_then(|device| {
-            temporary::lookup(device).or_else(|| {
-                self.device_policies
-                    .get(&*device.to_ascii_lowercase())
-                    .cloned()
-            })
-        }) {
+        self.with_context(context, |context| self.explain_prepared(context))
+    }
+
+    fn explain_prepared(&self, context: &RouteContext<'_>) -> RouteExplanation {
+        if let Some(decision) = self.mandatory_decision(context) {
+            return RouteExplanation {
+                action: decision.action,
+                selected_rule: None,
+                source: DecisionSource::Strict,
+                steps: vec![ExplainStep {
+                    rule_index: 0,
+                    line: 0,
+                    kind: "STRICT".into(),
+                    payload: decision.id.into(),
+                    matched: decision.status == ConditionStatus::Matched,
+                    selected: true,
+                    status: decision.status,
+                    conditions: vec![ExplainCondition {
+                        kind: "EGRESS-CONSTRAINT",
+                        payload: decision.reason.into(),
+                        status: decision.status,
+                        children: Vec::new(),
+                    }],
+                    bypassed: false,
+                }],
+            };
+        }
+        if let Some((action, source)) = self.device_policy(context)
+            && !self.bypasses_rule(&action)
+        {
             return RouteExplanation {
                 action,
                 selected_rule: None,
+                source,
                 steps: vec![ExplainStep {
                     rule_index: 0,
                     line: 0,
                     kind: "DEVICE-POLICY".into(),
+                    payload: context.device.unwrap_or_default().into(),
                     matched: true,
                     selected: true,
+                    status: ConditionStatus::Matched,
+                    conditions: Vec::new(),
+                    bypassed: false,
                 }],
             };
         }
-        let selected_rule = self
-            .raw
-            .iter()
-            .position(|rule| rule.matches(context))
-            .or(self.fallback);
-        let selected = selected_rule;
-        let mut steps = Vec::with_capacity(selected.map_or(self.raw.len(), |index| index + 1));
+        let inherited = self
+            .inherited_policy(context)
+            .filter(|action| !self.bypasses_rule(action));
+        let mut steps = Vec::new();
         for (index, rule) in self.raw.iter().enumerate() {
-            let matched = rule.matches(context);
+            if self.fallback == Some(index)
+                && let Some(action) = inherited.clone()
+            {
+                return self.inherited_explanation(action, context);
+            }
+            let mut conditions = Vec::new();
+            let status = rule.evaluate(self, context, Some(&mut conditions));
+            let matched = status == ConditionStatus::Matched;
+            let bypassed = matched && self.bypasses_rule(&self.actions[index]);
+            let selected = matched && !bypassed;
             steps.push(ExplainStep {
                 rule_index: index,
                 line: self.rule_lines[index],
-                kind: rule.name().to_string(),
+                kind: rule.name().into(),
+                payload: self.payloads[index].to_string(),
                 matched,
-                selected: Some(index) == selected,
+                selected,
+                status,
+                conditions,
+                bypassed,
             });
-            if matched {
-                break;
+            if selected {
+                return RouteExplanation {
+                    action: self.actions[index].clone(),
+                    selected_rule: Some(index),
+                    source: DecisionSource::Rule,
+                    steps,
+                };
             }
         }
+        if let Some(action) = inherited {
+            return self.inherited_explanation(action, context);
+        }
         RouteExplanation {
-            action: selected_rule
-                .map_or_else(|| Action::Direct, |index| self.actions[index].clone()),
-            selected_rule,
+            action: self.implicit_default.clone().unwrap_or(Action::Direct),
+            selected_rule: None,
+            source: DecisionSource::Default,
             steps,
         }
     }
 
-    fn analyze_conflicts(&mut self) {
-        let mut after_match = false;
-        for index in 0..self.raw.len() {
-            let line = self.rule_lines[index];
-            if after_match {
-                self.diagnostics.push(RuleDiagnostic {
-                    kind: DiagnosticKind::Unreachable,
-                    line,
-                    message: format!("line {line} is unreachable after MATCH"),
-                });
-                continue;
-            }
-            if matches!(self.raw[index], CompiledRule::Match) {
-                after_match = true;
-            }
-            for previous in 0..index {
-                let duplicate = self.raw[previous].same_matcher(&self.raw[index]);
-                if duplicate
-                    || (self.actions[index] != self.actions[previous]
-                        && self.raw[previous].shadows(&self.raw[index]))
-                {
-                    self.diagnostics.push(RuleDiagnostic {
-                        kind: if duplicate {
-                            DiagnosticKind::Duplicate
-                        } else {
-                            DiagnosticKind::Shadowed
-                        },
-                        line,
-                        message: format!(
-                            "line {line} {} is shadowed by line {}",
-                            self.raw[index].name(),
-                            self.rule_lines[previous]
-                        ),
-                    });
-                    break;
-                }
-            }
-        }
+    /// Whether a DNS decision used an explicit rule that can inspect the domain.
+    pub fn uses_domain_rule(&self, index: usize) -> bool {
+        self.raw
+            .get(index)
+            .is_some_and(|rule| rule.uses_domain(self))
     }
 
     fn compiled_match(&self, context: &RouteContext<'_>) -> Option<usize> {
@@ -871,6 +1441,9 @@ impl Router {
         Self::take_best(
             &mut best,
             context.source_ip.and_then(|ip| {
+                if self.source_cidrs.len() >= 64 {
+                    return self.source_prefixes.lookup(ip);
+                }
                 self.source_cidrs
                     .iter()
                     .filter(|(cidr, _)| cidr.contains(ip))
@@ -880,19 +1453,29 @@ impl Router {
         );
         Self::take_best(
             &mut best,
-            self.destination_ports
-                .iter()
-                .filter(|(range, _)| range.contains(context.destination_port))
-                .map(|(_, index)| *index)
-                .min(),
+            self.destination_port_index.as_ref().map_or_else(
+                || {
+                    self.destination_ports
+                        .iter()
+                        .filter(|(range, _)| range.contains(context.destination_port))
+                        .map(|(_, index)| *index)
+                        .min()
+                },
+                |index| index.lookup(context.destination_port),
+            ),
         );
         Self::take_best(
             &mut best,
-            self.source_ports
-                .iter()
-                .filter(|(range, _)| range.contains(context.source_port))
-                .map(|(_, index)| *index)
-                .min(),
+            self.source_port_index.as_ref().map_or_else(
+                || {
+                    self.source_ports
+                        .iter()
+                        .filter(|(range, _)| range.contains(context.source_port))
+                        .map(|(_, index)| *index)
+                        .min()
+                },
+                |index| index.lookup(context.source_port),
+            ),
         );
         if let Some(value) = context.network {
             Self::take_best(&mut best, Self::indexed_min(&self.networks, value));
@@ -917,10 +1500,27 @@ impl Router {
         for set in context.rule_sets {
             Self::take_best(&mut best, Self::indexed_min(&self.rule_sets, set));
         }
-        best
+        Self::take_best(&mut best, self.anchored_domain_match(context));
+        let limit = best
+            .into_iter()
+            .chain(self.fallback)
+            .min()
+            .unwrap_or(self.raw.len());
+        for &idx in &self.logical {
+            if idx >= limit {
+                break;
+            }
+            if self.raw[idx].evaluate(self, context, None) == ConditionStatus::Matched {
+                return Some(idx);
+            }
+        }
+        best.into_iter().chain(self.fallback).min()
     }
 
     fn ip_match(&self, ip: IpAddr) -> Option<usize> {
+        if self.cidrs.len() >= 64 {
+            return self.destination_prefixes.lookup(ip);
+        }
         self.cidrs
             .iter()
             .filter(|(c, _)| c.contains(ip))
@@ -934,7 +1534,7 @@ impl Router {
 
     fn indexed_min(index: &HashMap<Box<str>, Vec<usize>>, value: &str) -> Option<usize> {
         index
-            .get(value.to_ascii_lowercase().as_str())
+            .get(normalized_identifier(value).as_ref())
             .and_then(|values| values.iter().min().copied())
     }
 
@@ -945,10 +1545,15 @@ impl Router {
     }
 
     pub fn has_domain_rules(&self) -> bool {
-        !(self.exact.is_empty()
-            && self.suffix.is_empty()
-            && self.keywords.is_empty()
-            && self.geosite.is_empty())
+        self.logical
+            .iter()
+            .any(|&index| self.uses_domain_rule(index))
+            || !(self.exact.is_empty()
+                && self.suffix.is_empty()
+                && self.logical_exact.is_empty()
+                && self.logical_suffix.is_empty()
+                && self.keywords.is_empty()
+                && self.geosite.is_empty())
     }
 
     /// Matches the intercepted IP and the domain found in the application data.
@@ -970,6 +1575,7 @@ struct LiveState {
     history: std::collections::VecDeque<Arc<Router>>,
     capacity: usize,
     devices: HashMap<IpAddr, String>,
+    revoker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Live {
@@ -983,6 +1589,7 @@ impl Live {
             history: std::collections::VecDeque::new(),
             capacity,
             devices: HashMap::new(),
+            revoker: None,
         })))
     }
 
@@ -990,8 +1597,15 @@ impl Live {
         self.0.read().unwrap().current.clone()
     }
 
-    pub fn set(&self, r: Router) {
+    pub fn set(&self, mut r: Router) {
         let mut state = self.0.write().unwrap();
+        let strict_update = r.has_egress_rules() || state.current.has_egress_rules();
+        let previous = state.current.clone();
+        let mut admission = strict_update.then(|| previous.admission.write().unwrap());
+        if let Some(admission) = admission.as_mut() {
+            **admission = true;
+        }
+        r.admission = Arc::default();
         if state.capacity != 0 {
             let previous = state.current.clone();
             state.history.push_back(previous);
@@ -1000,13 +1614,53 @@ impl Live {
             }
         }
         state.current = Arc::new(r);
+        if strict_update && let Some(revoke) = &state.revoker {
+            revoke();
+        }
+    }
+
+    pub fn set_flow_revoker(&self, revoke: impl Fn() + Send + Sync + 'static) {
+        self.0.write().unwrap().revoker = Some(Arc::new(revoke));
+    }
+
+    /// Publishes a new graph policy snapshot without adding a user-visible rule-history entry.
+    pub fn set_inherited_policies(&self, policies: impl IntoIterator<Item = (String, Action)>) {
+        let mut state = self.0.write().unwrap();
+        state.current = Arc::new(
+            state
+                .current
+                .as_ref()
+                .clone()
+                .with_inherited_policies(policies),
+        );
+    }
+
+    pub fn validate_outbounds(&self, contains: impl Fn(&str) -> bool) -> Result<(), String> {
+        let state = self.0.read().unwrap();
+        for router in std::iter::once(&state.current).chain(&state.history) {
+            if let Some(name) = router.outbound_names().find(|name| !contains(name)) {
+                return Err(format!("rules use undefined outbound {name:?}"));
+            }
+        }
+        Ok(())
     }
 
     pub fn rollback(&self) -> Option<Arc<Router>> {
         let mut state = self.0.write().unwrap();
         let previous = state.history.pop_back()?;
-        state.current = previous.clone();
-        Some(previous)
+        let strict_update = previous.has_egress_rules() || state.current.has_egress_rules();
+        let current = state.current.clone();
+        let mut admission = strict_update.then(|| current.admission.write().unwrap());
+        if let Some(admission) = admission.as_mut() {
+            **admission = true;
+        }
+        let mut restored = previous.as_ref().clone();
+        restored.admission = Arc::default();
+        state.current = Arc::new(restored);
+        if strict_update && let Some(revoke) = &state.revoker {
+            revoke();
+        }
+        Some(state.current.clone())
     }
 
     pub fn rollback_count(&self) -> usize {
@@ -1035,6 +1689,84 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_conditions_share_provider_matches_and_first_match_with_the_trace() {
+        let router = Router::parse_with_loader(
+            "AND,((RULE-SET,media),(NOT,((OR,((NETWORK,udp),(SRC-PORT,53)))))),proxy
+MATCH,DIRECT
+DOMAIN,edge.test,REJECT",
+            |refs| {
+                assert!(refs.rule_sets.contains("media"));
+                let mut sources = Sources::default();
+                sources.rule_sets.insert(
+                    "media".into(),
+                    vec![sources::SourceRule::DomainSuffix("edge.test".into())],
+                );
+                Ok(sources)
+            },
+        )
+        .unwrap();
+        let context = RouteContext {
+            domain: Some("CDN.Edge.Test."),
+            network: Some("tcp"),
+            source_port: Some(50_000),
+            ..RouteContext::default()
+        };
+        let report = router.route_explain(&context);
+        assert_eq!(
+            router.classify(&context),
+            (report.action.clone(), report.selected_rule)
+        );
+        assert_eq!(report.action, Action::Outbound("proxy".into()));
+        assert_eq!(
+            report.steps[0].conditions[1].children[0].status,
+            ConditionStatus::Missed
+        );
+        assert_eq!(router.summaries()[0].hits, 0);
+        let udp = RouteContext {
+            network: Some("udp"),
+            ..context.clone()
+        };
+        let report = router.route_explain(&udp);
+        assert_eq!(report.action, Action::Direct);
+        let or = &report.steps[0].conditions[1].children[0];
+        assert_eq!(or.children[1].status, ConditionStatus::Skipped);
+        let missing = RouteContext {
+            source_port: None,
+            ..context
+        };
+        let report = router.route_explain(&missing);
+        assert_eq!(report.steps[0].status, ConditionStatus::MissingData);
+        assert_eq!(router.classify(&missing), (Action::Direct, Some(1)));
+        assert_eq!(
+            router.classify(&RouteContext {
+                domain: Some("edge.test"),
+                ..RouteContext::default()
+            }),
+            (Action::Direct, Some(1))
+        );
+    }
+
+    #[test]
+    fn logical_syntax_reports_the_offending_condition() {
+        let Err(error) = Router::parse(
+            "# comment
+AND,((DOMAIN,a.test),(NOT,((SRC-PORT,bad)))),REJECT",
+        ) else {
+            panic!("invalid port was accepted")
+        };
+        assert_eq!(error.line, 2);
+        assert!(error.msg.contains("AND condition 2: NOT condition 1"));
+        for text in [
+            "NOT,((NETWORK,tcp),(NETWORK,udp)),REJECT",
+            "OR,((NETWORK,tcp)),REJECT",
+            "AND,((NETWORK,tcp),(MATCH,REJECT)),REJECT",
+            "AND,((NETWORK,tcp),(DOMAIN,example.test),REJECT",
+        ] {
+            assert!(Router::parse(text).is_err(), "{text}");
+        }
+    }
 
     #[test]
     fn route_counts_hits_per_rule_while_classify_does_not() {
@@ -1074,6 +1806,57 @@ mod tests {
         assert_eq!(summaries[0].payload, "video.test");
         assert_eq!(summaries[2].payload, "");
         assert_eq!(router.policy_hits(), 1);
+    }
+
+    #[test]
+    fn inherited_policy_is_applied_after_explicit_rules_and_before_match() {
+        let router = Router::parse("DOMAIN,explicit.test,REJECT\nMATCH,DIRECT")
+            .unwrap()
+            .with_inherited_policies([
+                ("child.test".to_owned(), Action::Outbound("proxy".into())),
+                ("explicit.test".to_owned(), Action::Direct),
+            ]);
+        let child = RouteContext {
+            domain: Some("CHILD.TEST."),
+            ..RouteContext::default()
+        };
+        assert_eq!(router.route(&child), Action::Outbound("proxy".into()));
+        let explanation = router.route_explain(&child);
+        assert_eq!(explanation.action, Action::Outbound("proxy".into()));
+        assert_eq!(explanation.steps[0].kind, "GRAPH-INHERITED");
+        assert_eq!(
+            router.route(&RouteContext {
+                domain: Some("explicit.test"),
+                ..RouteContext::default()
+            }),
+            Action::Reject
+        );
+        assert_eq!(
+            router.route(&RouteContext {
+                domain: Some("unknown.test"),
+                ..RouteContext::default()
+            }),
+            Action::Direct
+        );
+    }
+
+    #[test]
+    fn inherited_policy_preserves_group_bypass_when_published() {
+        let router = Router::parse("DOMAIN,child.test,proxy").unwrap();
+        router.set_group_bypass(|name| name == "proxy");
+        let router = router
+            .with_inherited_policies([("child.test".to_owned(), Action::Outbound("proxy".into()))]);
+
+        assert_eq!(router.route_domain("child.test"), Action::Direct);
+        assert_eq!(
+            router
+                .route_explain(&RouteContext {
+                    domain: Some("child.test"),
+                    ..RouteContext::default()
+                })
+                .source,
+            DecisionSource::Default
+        );
     }
 
     #[test]
@@ -1219,10 +2002,12 @@ mod tests {
                 source_port: Some(50005),
                 network: Some(network),
                 device: Some(device),
+                process_name: None,
                 geoip: &geo,
                 geosite: &site,
                 asn: &asns,
                 rule_sets: &sets,
+                ..RouteContext::default()
             };
             let naive = router
                 .raw
@@ -1298,7 +2083,7 @@ mod tests {
         IP-CIDR,10.0.0.0/8,DIRECT
         IP-CIDR,0.0.0.0/0,proxy
         IP-CIDR6,fd00::/8,DIRECT
-        MATCH,proxy
+        MATCH,REJECT
     ";
 
     fn p(n: &str) -> Action {
@@ -1312,9 +2097,9 @@ mod tests {
         assert_eq!(r.route_domain("www.example.com"), p("proxy"));
         assert_eq!(r.route_domain("WWW.Example.COM."), p("proxy"));
         assert_eq!(r.route_domain("api.example.com"), Action::Direct);
-        assert_eq!(r.route_domain("badexample.com"), p("proxy"));
+        assert_eq!(r.route_domain("badexample.com"), Action::Reject);
         assert_eq!(r.route_domain("my-tracker.net"), Action::Reject);
-        assert_eq!(r.route_domain("other.org"), p("proxy"));
+        assert_eq!(r.route_domain("other.org"), Action::Reject);
     }
 
     #[test]
@@ -1323,7 +2108,7 @@ mod tests {
         assert_eq!(r.route_ip("10.1.2.3".parse().unwrap()), Action::Direct);
         assert_eq!(r.route_ip("8.8.8.8".parse().unwrap()), p("proxy"));
         assert_eq!(r.route_ip("fd12::1".parse().unwrap()), Action::Direct);
-        assert_eq!(r.route_ip("2001:db8::1".parse().unwrap()), p("proxy"));
+        assert_eq!(r.route_ip("2001:db8::1".parse().unwrap()), Action::Reject);
     }
 
     #[test]

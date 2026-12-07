@@ -17,3 +17,4 @@
 | 0009 | Routing: компиляция правил в индексированные сегменты | Proposed | S10 |
 | 0010 | Management: axum, Clash API subset, встроенная SPA | Proposed | S12 |
 | 0011 | Persistence: SQLite только для intel-данных, отдельный поток | Accepted | — |
+| 0013 | Domain Dependency Graph: bounded graph, compiled inherited-policy lookup | Accepted for the initial manual-policy slice | — |

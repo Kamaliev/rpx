@@ -3,6 +3,7 @@
 
 pub mod adaptive;
 pub mod discovery;
+pub mod graph;
 pub mod kb;
 pub mod learning;
 pub mod scoring;

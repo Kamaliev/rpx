@@ -1,89 +1,531 @@
 #!/bin/sh
-# Entware init script: /opt/etc/init.d/S99rpx start|stop|restart|reload|status|access
+# Entware lifecycle: start|stop|restart|reload|status|access.
+# Policy protection is owned by rpx-rules.sh; only package removal uninstalls it.
+set -f
+umask 077
+
 BIN=${BIN:-/opt/sbin/rpx}
 CONF=${CONF:-/opt/etc/rpx/rpx.conf}
 RULES=${RULES:-/opt/etc/rpx/rpx-rules.sh}
+SUPERVISOR=${SUPERVISOR:-/opt/etc/rpx/rpx-supervise.sh}
 PIDFILE=${PIDFILE:-/opt/var/run/rpx.pid}
+SUPERVISOR_PIDFILE=${SUPERVISOR_PIDFILE:-/opt/var/run/rpx.supervisor.pid}
+DAEMON_IDENTITY=${DAEMON_IDENTITY:-/opt/var/run/rpx.daemon.identity}
+SUPERVISOR_IDENTITY=${SUPERVISOR_IDENTITY:-/opt/var/run/rpx.supervisor.identity}
+GENERATION_FILE=${GENERATION_FILE:-/opt/var/run/rpx.generation}
+INTENTIONAL_FILE=${INTENTIONAL_FILE:-/opt/var/run/rpx.intentional}
 INTERCEPTION_STATE=${INTERCEPTION_STATE:-/opt/var/run/rpx.interception}
+LOCK=${LOCK:-/opt/var/run/rpx.lifecycle.lock}
 LOG=${LOG:-/opt/var/log/rpx.log}
-
 FIRST_RUN=${FIRST_RUN:-/opt/etc/rpx/first-run.sh}
 RUNTIME_CONF=${RUNTIME_CONF:-/opt/var/run/rpx-first-run.conf}
+STATUS=${LIFECYCLE_STATUS:-/opt/var/lib/rpx/lifecycle.status}
+SNAPSHOT=${POLICY_SNAPSHOT:-/opt/var/lib/rpx/policy.last-good}
+RECOVERY=${POLICY_RECOVERY_STATE:-/opt/var/lib/rpx/policy.recovery}
+START_TIMEOUT=${START_TIMEOUT:-10}
+STOP_TIMEOUT=${STOP_TIMEOUT:-5}
+LOCK_ATTEMPTS=${LOCK_ATTEMPTS:-15}
+case $START_TIMEOUT in ''|*[!0-9]*) START_TIMEOUT=10 ;; esac
+case $STOP_TIMEOUT in ''|*[!0-9]*) STOP_TIMEOUT=5 ;; esac
+case $LOCK_ATTEMPTS in ''|*[!0-9]*) LOCK_ATTEMPTS=15 ;; esac
 
-first_run() { [ "$(cat "$CONF")" = '# rpx first-run: LAN dashboard' ]; }
+export BIN CONF RULES PIDFILE SUPERVISOR_PIDFILE DAEMON_IDENTITY SUPERVISOR_IDENTITY
+export GENERATION_FILE INTENTIONAL_FILE INTERCEPTION_STATE LOCK LOG
+export LIFECYCLE_STATUS STATUS POLICY_SNAPSHOT SNAPSHOT POLICY_RECOVERY_STATE RECOVERY
+# LIFECYCLE_STATUS/POLICY_* are the override names; supervisor reads those first.
+export LIFECYCLE_STATUS="$STATUS" POLICY_SNAPSHOT="$SNAPSHOT" POLICY_RECOVERY_STATE="$RECOVERY"
+export RPX_ROUTING_MARK="${RPX_ROUTING_MARK:-0x40000000}"
+export LOCK_ATTEMPTS
 
-running() { [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
+# shellcheck source=dist/rpx-lock.sh
+. "${LOCK_HELPER:-/opt/etc/rpx/rpx-lock.sh}"
+POLICY_MODE=1
+ACTIVE_CONF=$CONF
+GENERATION=0
 
-read_state() {
-  [ -r "$INTERCEPTION_STATE" ] &&
-    read -r state_pid backend tcp_port udp_port udp routing_mark < "$INTERCEPTION_STATE" &&
-    [ "$state_pid" = "$(cat "$PIDFILE")" ]
+first_run() {
+  [ -r "$CONF" ] && [ "$(cat "$CONF" 2>/dev/null)" = '# rpx first-run: LAN dashboard' ]
 }
 
-case "$1" in
-start)
-  running && { echo "rpx already running"; exit 0; }
-  export RPX_ROUTING_MARK=${RPX_ROUTING_MARK:-0x40000000}
-  if first_run; then
-    sh "$FIRST_RUN" prepare "$(dirname "$CONF")" "$RUNTIME_CONF" || exit 1
-    CONF=$RUNTIME_CONF
+process_start() {
+  if [ ! -r "/proc/$1/stat" ]; then
+    printf '%s\n' -
+    return 0
   fi
-  "$BIN" check "$CONF" || exit 1
-  rm -f "$INTERCEPTION_STATE"
-  set -- serve --config "$CONF" --interception-state "$INTERCEPTION_STATE"
-  if [ "$CONF" != "$RUNTIME_CONF" ] && [ "$(sh "$RULES" probe)" = redirect ]; then
-    set -- "$@" --interception redirect
+  sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'
+}
+
+write_identity() {
+  wi_path=$1
+  wi_pid=$2
+  wi_start=$(process_start "$wi_pid")
+  [ -n "$wi_start" ] || wi_start=-
+  wi_tmp="$wi_path.$$"
+  if printf '%s %s\n' "$wi_pid" "$wi_start" > "$wi_tmp"; then
+    chmod 600 "$wi_tmp" 2>/dev/null || :
+    mv -f "$wi_tmp" "$wi_path"
+  else
+    rm -f "$wi_tmp"
+    return 1
   fi
-  "$BIN" "$@" >> "$LOG" 2>&1 &
-  pid=$!
-  echo "$pid" > "$PIDFILE"
-  attempts=0
-  until running && read_state; do
-    if ! running || [ "$attempts" -ge 5 ]; then
-      kill "$pid" 2>/dev/null
-      rm -f "$PIDFILE" "$INTERCEPTION_STATE"
-      echo "rpx failed to initialize, see $LOG" >&2
-      exit 1
+}
+
+identity_matches() {
+  im_path=$1
+  im_pid=$2
+  case $im_pid in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$im_pid" 2>/dev/null || return 1
+  [ -r "$im_path" ] || return 0
+  read -r im_recorded_pid im_recorded_start im_extra < "$im_path" || return 1
+  [ -z "$im_extra" ] && [ "$im_recorded_pid" = "$im_pid" ] || return 1
+  [ "$im_recorded_start" = - ] && return 0
+  im_current=$(process_start "$im_pid")
+  [ -n "$im_current" ] && [ "$im_current" = "$im_recorded_start" ]
+}
+
+running() {
+  [ -r "$PIDFILE" ] || return 1
+  running_pid=$(cat "$PIDFILE" 2>/dev/null)
+  identity_matches "$DAEMON_IDENTITY" "$running_pid"
+}
+
+supervisor_running() {
+  [ -r "$SUPERVISOR_PIDFILE" ] || return 1
+  supervisor_running_pid=$(cat "$SUPERVISOR_PIDFILE" 2>/dev/null)
+  identity_matches "$SUPERVISOR_IDENTITY" "$supervisor_running_pid"
+}
+
+read_state() {
+  [ -r "$INTERCEPTION_STATE" ] && [ -r "$PIDFILE" ] || return 1
+  read -r state_pid state_backend state_tcp_port state_udp_port state_udp state_routing_mark state_extra < "$INTERCEPTION_STATE" || return 1
+  [ -z "$state_extra" ] && [ "$state_pid" = "$(cat "$PIDFILE" 2>/dev/null)" ] || return 1
+  case $state_pid in ''|*[!0-9]*) return 1 ;; esac
+  case $state_backend in admin|tproxy|redirect|none) ;; *) return 1 ;; esac
+  case $state_tcp_port in ''|*[!0-9]*) return 1 ;; esac
+  case $state_udp_port in ''|*[!0-9]*) return 1 ;; esac
+  case $state_udp in active|unavailable|disabled) ;; *) return 1 ;; esac
+  case $state_routing_mark in ''|*[!0-9A-Fa-fx]*) return 1 ;; esac
+  return 0
+}
+
+replace_value() {
+  rv_path=$1
+  rv_value=$2
+  rv_tmp="$rv_path.$$"
+  if printf '%s\n' "$rv_value" > "$rv_tmp"; then
+    chmod 600 "$rv_tmp" 2>/dev/null || :
+    mv -f "$rv_tmp" "$rv_path"
+  else
+    rm -f "$rv_tmp"
+    return 1
+  fi
+}
+
+ensure_layout() {
+  mkdir -p "$(dirname "$STATUS")" "$(dirname "$SNAPSHOT")" "$(dirname "$RECOVERY")" \
+    "$(dirname "$PIDFILE")" "$(dirname "$SUPERVISOR_PIDFILE")" \
+    "$(dirname "$GENERATION_FILE")" "$(dirname "$LOG")" || return 1
+  touch "$LOG" && chmod 600 "$LOG"
+}
+
+recovery_value() {
+  if [ -f "$RECOVERY" ]; then printf '%s\n' recovered; else printf '%s\n' current; fi
+}
+
+write_status() {
+  ws_state=$1
+  ws_reason=$2
+  ws_backend=$3
+  ws_udp=$4
+  ws_recovery=$5
+  ws_pid=$6
+  ws_supervisor_pid=$7
+  case $ws_state in starting|running|degraded|stopped|failed) ;; *) ws_state=failed ;; esac
+  case $ws_reason in ''|*[!a-z0-9-]*) ws_reason=unspecified ;; esac
+  case $ws_backend in admin|tproxy|redirect|none) ;; *) ws_backend=none ;; esac
+  case $ws_udp in active|unavailable|disabled|none) ;; *) ws_udp=none ;; esac
+  case $ws_recovery in current|recovered|none) ;; *) ws_recovery=none ;; esac
+  case $ws_pid in ''|*[!0-9]*) ws_pid= ;; esac
+  case $ws_supervisor_pid in ''|*[!0-9]*) ws_supervisor_pid= ;; esac
+  ws_epoch=$(date +%s 2>/dev/null || printf '%s\n' 0)
+  case $ws_epoch in ''|*[!0-9]*) ws_epoch=0 ;; esac
+  ws_tmp=$(mktemp "$STATUS.tmp.XXXXXX" 2>/dev/null) || return 1
+  {
+    printf 'schema=1\nstate=%s\nreason=%s\nbackend=%s\nudp=%s\nrecovery=%s\n' \
+      "$ws_state" "$ws_reason" "$ws_backend" "$ws_udp" "$ws_recovery"
+    [ -z "$ws_pid" ] || printf 'pid=%s\n' "$ws_pid"
+    [ -z "$ws_supervisor_pid" ] || printf 'supervisor_pid=%s\n' "$ws_supervisor_pid"
+    printf 'timestamp=%s\n' "$ws_epoch"
+  } > "$ws_tmp" || { rm -f "$ws_tmp"; return 1; }
+  chmod 600 "$ws_tmp" || { rm -f "$ws_tmp"; return 1; }
+  mv -f "$ws_tmp" "$STATUS" || { rm -f "$ws_tmp"; return 1; }
+}
+
+mark_intentional() {
+  [ -r "$GENERATION_FILE" ] || return 0
+  mi_generation=$(cat "$GENERATION_FILE" 2>/dev/null)
+  case $mi_generation in ''|*[!0-9]*) return 0 ;; esac
+  replace_value "$INTENTIONAL_FILE" "$mi_generation"
+}
+
+terminate_processes() {
+  mark_intentional || :
+  if supervisor_running; then
+    kill -TERM "$supervisor_running_pid" 2>/dev/null || :
+  fi
+  if running; then
+    kill -TERM "$running_pid" 2>/dev/null || :
+  fi
+  tp_attempt=0
+  while running; do
+    tp_attempt=$((tp_attempt + 1))
+    if [ "$tp_attempt" -ge "$STOP_TIMEOUT" ]; then
+      kill -KILL "$running_pid" 2>/dev/null || :
+      break
     fi
-    attempts=$((attempts + 1))
     sleep 1
   done
-  if { [ "$backend" != admin ] && ! sh "$RULES" up "$backend" "$tcp_port" "$udp_port" "$routing_mark"; } || ! running; then
-    rm -f "$INTERCEPTION_STATE"
-    [ "$backend" = admin ] || sh "$RULES" down
-    kill "$pid" 2>/dev/null
-    rm -f "$PIDFILE"
-    echo "failed to install $backend rules" >&2
-    exit 1
-  fi
-  echo "rpx started" ;;
-access)
-  running && read_state && [ "$backend" = admin ] && first_run || { echo "First-run dashboard is not active" >&2; exit 1; }
-  exec sh "$FIRST_RUN" access "$(dirname "$CONF")" "$RUNTIME_CONF" ;;
-stop)
-  admin_only=false
-  if read_state; then
-    [ "$backend" = admin ] && admin_only=true
-  elif first_run; then
-    admin_only=true
-  fi
+}
+
+cleanup_runtime() {
+  rm -f "$PIDFILE" "$SUPERVISOR_PIDFILE" "$DAEMON_IDENTITY" "$SUPERVISOR_IDENTITY" \
+    "$INTERCEPTION_STATE"
+}
+
+stop_interception() {
+  [ "$POLICY_MODE" = 1 ] || return 0
   rm -f "$INTERCEPTION_STATE"
-  "$admin_only" || sh "$RULES" down
-  running && kill "$(cat "$PIDFILE")"
-  rm -f "$PIDFILE"
-  echo "rpx stopped" ;;
-restart) "$0" stop; "$0" start ;;
-reload)
-  running || { echo "rpx not running"; exit 1; }
-  if first_run; then CONF=$RUNTIME_CONF; fi
-  "$BIN" check "$CONF" || exit 1
-  kill -HUP "$(cat "$PIDFILE")" ;;
-status)
-  running || { echo "stopped"; exit 1; }
-  if read_state; then
-    echo "running backend=$backend tcp_port=$tcp_port udp_port=$udp_port udp=$udp routing_mark=${routing_mark:-0x0}"
+  sh "$RULES" stop
+}
+
+fail_start() {
+  fail_reason=$1
+  stop_interception || :
+  terminate_processes
+  cleanup_runtime
+  write_status failed "$fail_reason" none none "$(recovery_value)" '' '' || :
+  echo "rpx: start failed; state=failed reason=$fail_reason; see $LOG" >&2
+  return 1
+}
+
+next_generation() {
+  ng_old=0
+  if [ -r "$GENERATION_FILE" ]; then
+    ng_old=$(cat "$GENERATION_FILE" 2>/dev/null)
+  fi
+  case $ng_old in ''|*[!0-9]*|0|0[0-9]*) ng_old=0 ;; esac
+  [ "${#ng_old}" -le 9 ] || ng_old=0
+  GENERATION=$((ng_old + 1))
+  replace_value "$GENERATION_FILE" "$GENERATION" || return 1
+  rm -f "$INTENTIONAL_FILE"
+}
+
+start_service() {
+  acquire_lock false || return 1
+  ensure_layout || { echo 'rpx: cannot create runtime/durable directories' >&2; return 1; }
+  if running && supervisor_running; then
+    echo 'rpx already running'
+    return 0
+  fi
+
+  ACTIVE_CONF=$CONF
+  POLICY_MODE=1
+  if first_run; then
+    POLICY_MODE=0
+  fi
+
+  # Adopt no legacy/orphan process: terminate it under an intentional marker,
+  # remove its stale interception, then create a new supervised generation.
+  if running || supervisor_running; then
+    mark_intentional || :
+    rm -f "$INTERCEPTION_STATE"
+    [ "$POLICY_MODE" = 0 ] || sh "$RULES" stop || :
+    terminate_processes
+    cleanup_runtime
+  fi
+  next_generation || { echo 'rpx: cannot create lifecycle generation' >&2; return 1; }
+
+  if [ "$POLICY_MODE" = 0 ]; then
+    if ! sh "$FIRST_RUN" prepare "$(dirname "$CONF")" "$RUNTIME_CONF"; then
+      write_status failed admin-unavailable admin disabled "$(recovery_value)" '' '' || :
+      return 1
+    fi
+    ACTIVE_CONF=$RUNTIME_CONF
+    INITIAL_BACKEND='admin'
+    INITIAL_UDP=disabled
   else
-    echo "running"
-  fi ;;
-*) echo "usage: $0 start|stop|restart|reload|status|access"; exit 1 ;;
+    INITIAL_BACKEND=none
+    INITIAL_UDP=none
+    # Closed policy protection is always in place before check/probe/listeners.
+    if ! sh "$RULES" guard; then
+      fail_start guard-failed
+      return 1
+    fi
+  fi
+  if ! write_status starting operator-start "$INITIAL_BACKEND" "$INITIAL_UDP" "$(recovery_value)" '' ''; then
+    fail_start status-unavailable
+    return 1
+  fi
+
+  # Diagnostics stay in memory for classification; route text and credentials
+  # are never copied into lifecycle.status or a new preflight log.
+  CHECK_OUTPUT=$("$BIN" check "$ACTIVE_CONF" --policy-snapshot "$SNAPSHOT" --policy-recovery-state "$RECOVERY" 2>&1)
+  CHECK_RESULT=$?
+  if [ "$CHECK_RESULT" -ne 0 ]; then
+    case $CHECK_OUTPUT in
+      *'policy recovery failed'*) fail_start policy-unrecovered ;;
+      *) fail_start config-invalid ;;
+    esac
+    return 1
+  fi
+
+  SELECTED_BACKEND=auto
+  if [ "$POLICY_MODE" = 1 ]; then
+    PROBE_OUTPUT=$(sh "$RULES" probe 2>/dev/null)
+    PROBE_RESULT=$?
+    if [ "$PROBE_RESULT" -ne 0 ]; then
+      fail_start tproxy-unavailable
+      return 1
+    fi
+    case $PROBE_OUTPUT in
+      tproxy) SELECTED_BACKEND=auto ;;
+      redirect) SELECTED_BACKEND=redirect ;;
+      *) fail_start tproxy-unavailable; return 1 ;;
+    esac
+  fi
+
+  rm -f "$INTERCEPTION_STATE" "$PIDFILE" "$DAEMON_IDENTITY" \
+    "$SUPERVISOR_PIDFILE" "$SUPERVISOR_IDENTITY"
+  sh "$SUPERVISOR" "$GENERATION" "$ACTIVE_CONF" "$SELECTED_BACKEND" "$POLICY_MODE" 9>&- >> "$LOG" 2>&1 &
+  START_SUPERVISOR_PID=$!
+  if ! replace_value "$SUPERVISOR_PIDFILE" "$START_SUPERVISOR_PID"; then
+    kill -TERM "$START_SUPERVISOR_PID" 2>/dev/null || :
+    fail_start status-unavailable
+    return 1
+  fi
+  write_identity "$SUPERVISOR_IDENTITY" "$START_SUPERVISOR_PID" || :
+
+  START_ATTEMPT=0
+  START_READY=0
+  while :; do
+    if running && read_state; then
+      START_READY=1
+      break
+    fi
+    if ! supervisor_running && ! running; then
+      fail_start tproxy-unavailable
+      return 1
+    fi
+    if [ "$START_ATTEMPT" -ge "$START_TIMEOUT" ]; then
+      fail_start tproxy-unavailable
+      return 1
+    fi
+    START_ATTEMPT=$((START_ATTEMPT + 1))
+    sleep 1
+  done
+  [ "$START_READY" = 1 ] || { fail_start tproxy-unavailable; return 1; }
+
+  if [ "$POLICY_MODE" = 1 ]; then
+    if ! sh "$RULES" up "$state_backend" "$state_tcp_port" "$state_udp_port" "$state_routing_mark" >> "$LOG" 2>&1; then
+      fail_start rules-up-failed
+      return 1
+    fi
+  fi
+  if ! running; then
+    fail_start tproxy-unavailable
+    return 1
+  fi
+
+  FINAL_STATE=running
+  FINAL_REASON=operator-start
+  [ "$(recovery_value)" = recovered ] && FINAL_REASON=policy-recovered
+  if [ "$state_backend" = redirect ]; then
+    FINAL_STATE=degraded
+    FINAL_REASON=redirect-tcp-only
+  fi
+  if ! write_status "$FINAL_STATE" "$FINAL_REASON" "$state_backend" "$state_udp" \
+    "$(recovery_value)" "$state_pid" "$START_SUPERVISOR_PID"; then
+    fail_start status-unavailable
+    return 1
+  fi
+  echo "rpx started state=$FINAL_STATE reason=$FINAL_REASON"
+}
+
+stop_service() {
+  acquire_lock false || return 1
+  ensure_layout || return 1
+  POLICY_MODE=1
+  if first_run; then
+    POLICY_MODE=0
+  elif read_state && [ "$state_backend" = admin ]; then
+    POLICY_MODE=0
+  fi
+  mark_intentional || :
+  rm -f "$INTERCEPTION_STATE"
+  STOP_RULES_RESULT=0
+  if [ "$POLICY_MODE" = 1 ]; then
+    sh "$RULES" stop || STOP_RULES_RESULT=$?
+  fi
+  terminate_processes
+  cleanup_runtime
+  if [ "$STOP_RULES_RESULT" -eq 0 ]; then
+    write_status stopped operator-stop none none "$(recovery_value)" '' '' || return 1
+    echo 'rpx stopped state=stopped reason=operator-stop'
+    return 0
+  fi
+  write_status failed guard-failed none none "$(recovery_value)" '' '' || :
+  echo 'rpx stopped interception but guard repair failed' >&2
+  return 1
+}
+
+reload_service() {
+  acquire_lock false || return 1
+  ensure_layout || return 1
+  if ! running; then
+    echo 'rpx not running' >&2
+    return 1
+  fi
+  POLICY_MODE=1
+  ACTIVE_CONF=$CONF
+  if first_run; then
+    POLICY_MODE=0
+    ACTIVE_CONF=$RUNTIME_CONF
+  fi
+  if [ "$POLICY_MODE" = 1 ] && ! sh "$RULES" guard; then
+    fail_start guard-failed
+    return 1
+  fi
+  CHECK_OUTPUT=$("$BIN" check "$ACTIVE_CONF" --policy-snapshot "$SNAPSHOT" --policy-recovery-state "$RECOVERY" 2>&1)
+  CHECK_RESULT=$?
+  if [ "$CHECK_RESULT" -ne 0 ]; then
+    case $CHECK_OUTPUT in
+      *'policy recovery failed'*) fail_start policy-unrecovered ;;
+      *) fail_start config-invalid ;;
+    esac
+    return 1
+  fi
+  if ! running; then
+    fail_start tproxy-unavailable
+    return 1
+  fi
+  kill -HUP "$running_pid"
+}
+
+load_status() {
+  ls_schema=
+  ls_state=
+  ls_reason=
+  ls_backend=none
+  ls_udp=none
+  ls_recovery=none
+  ls_pid=
+  ls_supervisor_pid=
+  ls_timestamp=0
+  ls_lines=0
+  if [ ! -r "$STATUS" ]; then
+    STATUS_STATE=stopped
+    STATUS_REASON=no-status
+    STATUS_BACKEND=none
+    STATUS_UDP=none
+    STATUS_RECOVERY=none
+    STATUS_PID=
+    STATUS_SUPERVISOR_PID=
+    STATUS_TIMESTAMP=0
+    return 1
+  fi
+  while IFS='=' read -r ls_key ls_value; do
+    ls_lines=$((ls_lines + 1))
+    [ "$ls_lines" -le 10 ] || break
+    [ "${#ls_value}" -le 64 ] || continue
+    case $ls_key in
+      schema) ls_schema=$ls_value ;;
+      state) ls_state=$ls_value ;;
+      reason) ls_reason=$ls_value ;;
+      backend) ls_backend=$ls_value ;;
+      udp) ls_udp=$ls_value ;;
+      recovery) ls_recovery=$ls_value ;;
+      pid) ls_pid=$ls_value ;;
+      supervisor_pid) ls_supervisor_pid=$ls_value ;;
+      timestamp) ls_timestamp=$ls_value ;;
+    esac
+  done < "$STATUS"
+  STATUS_STATE=$ls_state
+  STATUS_REASON=$ls_reason
+  STATUS_BACKEND=$ls_backend
+  STATUS_UDP=$ls_udp
+  STATUS_RECOVERY=$ls_recovery
+  STATUS_PID=$ls_pid
+  STATUS_SUPERVISOR_PID=$ls_supervisor_pid
+  STATUS_TIMESTAMP=$ls_timestamp
+  [ "$ls_schema" = 1 ] || STATUS_STATE=invalid
+  case $STATUS_STATE in starting|running|degraded|stopped|failed) ;; *) STATUS_STATE=invalid ;; esac
+  case $STATUS_REASON in ''|*[!a-z0-9-]*) STATUS_STATE=invalid ;; esac
+  case $STATUS_BACKEND in admin|tproxy|redirect|none) ;; *) STATUS_STATE=invalid ;; esac
+  case $STATUS_UDP in active|unavailable|disabled|none) ;; *) STATUS_STATE=invalid ;; esac
+  case $STATUS_RECOVERY in current|recovered|none) ;; *) STATUS_STATE=invalid ;; esac
+  case $STATUS_PID in ''|*[!0-9]*) [ -z "$STATUS_PID" ] || STATUS_STATE=invalid ;; esac
+  case $STATUS_SUPERVISOR_PID in ''|*[!0-9]*) [ -z "$STATUS_SUPERVISOR_PID" ] || STATUS_STATE=invalid ;; esac
+  case $STATUS_TIMESTAMP in ''|*[!0-9]*) STATUS_STATE=invalid ;; esac
+  [ "$STATUS_STATE" != invalid ] || STATUS_REASON=status-invalid
+}
+
+show_recovery() {
+  [ -f "$RECOVERY" ] || return 0
+  sr_state=$(sed -n 's/.*"state"[ :]*"\([a-z]*\)".*/\1/p' "$RECOVERY" 2>/dev/null | head -n 1)
+  sr_reason=$(sed -n 's/.*"reason"[ :]*"\([a-z-]*\)".*/\1/p' "$RECOVERY" 2>/dev/null | head -n 1)
+  [ "$sr_state" = recovered ] || sr_state=present
+  case $sr_reason in ''|*[!a-z-]*) sr_reason=unparsed ;; esac
+  printf 'policy_recovery state=%s reason=%s\n' "$sr_state" "$sr_reason"
+}
+
+status_service() {
+  load_status || :
+  printf 'schema=1 state=%s reason=%s backend=%s udp=%s recovery=%s' \
+    "$STATUS_STATE" "$STATUS_REASON" "$STATUS_BACKEND" "$STATUS_UDP" "$STATUS_RECOVERY"
+  [ -z "$STATUS_PID" ] || printf ' pid=%s' "$STATUS_PID"
+  [ -z "$STATUS_SUPERVISOR_PID" ] || printf ' supervisor_pid=%s' "$STATUS_SUPERVISOR_PID"
+  printf ' timestamp=%s\n' "$STATUS_TIMESTAMP"
+  show_recovery
+
+  STATUS_LIVE=0
+  if running && read_state; then
+    STATUS_LIVE=1
+    printf 'running backend=%s tcp_port=%s udp_port=%s udp=%s routing_mark=%s\n' \
+      "$state_backend" "$state_tcp_port" "$state_udp_port" "$state_udp" "$state_routing_mark"
+  else
+    echo 'daemon=not-running interception_state=absent'
+  fi
+
+  STATUS_RULES_RESULT=0
+  if ! first_run && [ "$STATUS_BACKEND" != admin ]; then
+    if [ "$STATUS_LIVE" = 1 ]; then
+      sh "$RULES" status "$state_backend" "$state_tcp_port" "$state_udp_port" "$state_routing_mark" || STATUS_RULES_RESULT=$?
+    else
+      sh "$RULES" status || STATUS_RULES_RESULT=$?
+    fi
+  fi
+  [ "$STATUS_RULES_RESULT" -eq 0 ] || return 1
+  case $STATUS_STATE in
+    running|degraded) [ "$STATUS_LIVE" = 1 ] ;;
+    *) return 1 ;;
+  esac
+}
+
+case ${1:-} in
+  start) start_service ;;
+  stop) stop_service ;;
+  restart)
+    "$0" stop || exit $?
+    "$0" start
+    ;;
+  reload) reload_service ;;
+  status) status_service ;;
+  access)
+    if running && read_state && [ "$state_backend" = admin ] && first_run; then
+      exec sh "$FIRST_RUN" access "$(dirname "$CONF")" "$RUNTIME_CONF"
+    fi
+    echo 'First-run dashboard is not active' >&2
+    exit 1
+    ;;
+  *) echo "usage: $0 start|stop|restart|reload|status|access"; exit 1 ;;
 esac

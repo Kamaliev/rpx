@@ -5,6 +5,15 @@ use super::{ApiState, Request, action_name, connections, json_error, proxies, pr
 use super::{send, send_json};
 use rpc_net::stats;
 use rpc_route::RouteContext;
+fn explain_condition(condition: &rpc_route::ExplainCondition) -> Value {
+    json!({
+        "kind": condition.kind,
+        "payload": condition.payload,
+        "status": condition.status.as_str(),
+        "children": condition.children.iter().map(explain_condition).collect::<Vec<_>>(),
+    })
+}
+
 use serde_json::{Value, json};
 use std::io;
 use std::net::{IpAddr, TcpStream};
@@ -28,6 +37,69 @@ pub(super) struct Operation {
 }
 
 pub(super) const OPERATIONS: &[Operation] = &[
+    op(
+        "GET",
+        "/policy-metrics",
+        "getPolicyMetrics",
+        "Bounded policy counters and sampled admission latency",
+        "rules",
+        200,
+        false,
+    ),
+    op(
+        "GET",
+        "/policies",
+        "getPolicies",
+        "Export declarative policy document",
+        "rules",
+        200,
+        false,
+    ),
+    op(
+        "POST",
+        "/policies/import-clash",
+        "importClashPolicies",
+        "Convert Clash rule lists without changing first-match order",
+        "rules",
+        200,
+        true,
+    ),
+    op(
+        "GET",
+        "/selectors",
+        "getSelectors",
+        "Bounded passive outbound selection metrics",
+        "proxies",
+        200,
+        false,
+    ),
+    op(
+        "POST",
+        "/policies/validate",
+        "validatePolicies",
+        "Compile and preview policies without applying",
+        "rules",
+        200,
+        true,
+    ),
+    op(
+        "PUT",
+        "/policies",
+        "putPolicies",
+        "Persist and atomically publish validated policies",
+        "rules",
+        200,
+        true,
+    ),
+    op(
+        "GET",
+        "/egress",
+        "getEgress",
+        "Mandatory node guard states and constraints",
+        "rules",
+        200,
+        false,
+    ),
     op(
         "GET",
         "/subscription",
@@ -380,6 +452,132 @@ pub(super) const OPERATIONS: &[Operation] = &[
         false,
     ),
     op(
+        "GET",
+        "/graph/stats",
+        "getGraphStats",
+        "Domain dependency graph statistics and active inherited policies",
+        "graph",
+        200,
+        false,
+    ),
+    op(
+        "GET",
+        "/graph/nodes",
+        "listGraphNodes",
+        "Paginated domain nodes",
+        "graph",
+        200,
+        false,
+    ),
+    op(
+        "GET",
+        "/graph/edges",
+        "listGraphEdges",
+        "Paginated domain dependency edges",
+        "graph",
+        200,
+        false,
+    ),
+    op(
+        "GET",
+        "/graph/suggestions",
+        "listGraphSuggestions",
+        "Suggested and candidate dependencies",
+        "graph",
+        200,
+        false,
+    ),
+    op(
+        "GET",
+        "/graph/conflicts",
+        "listGraphConflicts",
+        "Domains with conflicting inherited route policies",
+        "graph",
+        200,
+        false,
+    ),
+    op(
+        "GET",
+        "/graph/export",
+        "exportGraph",
+        "Export a versioned domain graph",
+        "graph",
+        200,
+        false,
+    ),
+    op(
+        "POST",
+        "/graph/import",
+        "importGraph",
+        "Validate and import a versioned domain graph",
+        "graph",
+        200,
+        true,
+    ),
+    op(
+        "GET",
+        "/graph/domain/{domain}",
+        "getGraphDomain",
+        "Domain dependencies and effective routing policy",
+        "graph",
+        200,
+        false,
+    ),
+    op(
+        "POST",
+        "/graph/edges",
+        "addGraphEdge",
+        "Add and optionally confirm a manual dependency",
+        "graph",
+        201,
+        true,
+    ),
+    op(
+        "POST",
+        "/graph/rebuild",
+        "rebuildGraph",
+        "Recompile the inherited routing policy table",
+        "graph",
+        200,
+        false,
+    ),
+    op(
+        "POST",
+        "/graph/edges/{id}/confirm",
+        "confirmGraphEdge",
+        "Manually confirm a dependency",
+        "graph",
+        200,
+        false,
+    ),
+    op(
+        "POST",
+        "/graph/edges/{id}/reject",
+        "rejectGraphEdge",
+        "Manually reject a dependency",
+        "graph",
+        200,
+        false,
+    ),
+    op(
+        "POST",
+        "/graph/edges/{id}/pin",
+        "pinGraphEdge",
+        "Pin a dependency confidence",
+        "graph",
+        200,
+        true,
+    ),
+    op(
+        "DELETE",
+        "/graph/edges/{id}",
+        "deleteGraphEdge",
+        "Delete a dependency while retaining other graph knowledge",
+        "graph",
+        204,
+        false,
+    ),
+    op(
         "POST",
         "/config/reload",
         "reloadConfig",
@@ -591,6 +789,124 @@ fn discovery_detail(d: &rpc_intel::discovery::Discovery) -> Value {
     value
 }
 
+fn graph_edge_value(
+    graph: &rpc_intel::graph::DomainDependencyGraph,
+    edge: &rpc_intel::graph::Edge,
+) -> Value {
+    let kind = |kind| match kind {
+        rpc_intel::graph::EdgeType::DnsSequence => "dns-sequence",
+        rpc_intel::graph::EdgeType::Cname => "cname",
+        rpc_intel::graph::EdgeType::Temporal => "temporal",
+        rpc_intel::graph::EdgeType::Traffic => "traffic",
+        rpc_intel::graph::EdgeType::Manual => "manual",
+    };
+    let source = |source| match source {
+        rpc_intel::graph::EvidenceSource::Dns => "dns",
+        rpc_intel::graph::EvidenceSource::Connection => "connection",
+        rpc_intel::graph::EvidenceSource::Sni => "sni",
+        rpc_intel::graph::EvidenceSource::HttpHost => "http-host",
+        rpc_intel::graph::EvidenceSource::FakeIp => "fake-ip",
+        rpc_intel::graph::EvidenceSource::Discovery => "discovery",
+        rpc_intel::graph::EvidenceSource::Manual => "manual",
+    };
+    let status = match edge.status {
+        rpc_intel::graph::EdgeStatus::Observed => "observed",
+        rpc_intel::graph::EdgeStatus::Candidate => "candidate",
+        rpc_intel::graph::EdgeStatus::Suggested => "suggested",
+        rpc_intel::graph::EdgeStatus::Trusted => "trusted",
+        rpc_intel::graph::EdgeStatus::Confirmed => "confirmed",
+        rpc_intel::graph::EdgeStatus::Rejected => "rejected",
+        rpc_intel::graph::EdgeStatus::Expired => "expired",
+        rpc_intel::graph::EdgeStatus::Conflict => "conflict",
+    };
+    json!({
+        "id": edge.id,
+        "parent": edge.parent_domain(graph),
+        "child": edge.child_domain(graph),
+        "confidence": edge.confidence,
+        "types": edge.edge_types.iter().map(|value| kind(*value)).collect::<Vec<_>>(),
+        "sources": edge.evidence_sources.iter().map(|value| source(*value)).collect::<Vec<_>>(),
+        "observations": edge.observations,
+        "positive_observations": edge.positive_observations,
+        "negative_observations": edge.negative_observations,
+        "first_seen": edge.first_seen,
+        "last_seen": edge.last_seen,
+        "last_updated": edge.last_updated,
+        "status": status,
+        "manually_confirmed": edge.manually_confirmed,
+        "manually_rejected": edge.manually_rejected,
+        "pinned": edge.pinned,
+        "learning_locked": edge.learning_locked,
+    })
+}
+
+fn graph_pagination(path: &str) -> Result<(usize, usize), &'static str> {
+    let mut limit = 100;
+    let mut offset = 0;
+    if let Some((_, query)) = path.split_once('?') {
+        for (key, value) in query.split('&').filter_map(|part| part.split_once('=')) {
+            match key {
+                "limit" => {
+                    limit = value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|value| (1..=500).contains(value))
+                        .ok_or("limit must be between 1 and 500")?;
+                }
+                "offset" => {
+                    offset = value
+                        .parse()
+                        .map_err(|_| "offset must be a nonnegative integer")?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok((limit, offset))
+}
+
+fn graph_error(
+    stream: TcpStream,
+    error: rpc_intel::graph::GraphError,
+    origin: Option<&str>,
+) -> io::Result<()> {
+    use rpc_intel::graph::GraphError;
+    let status = match error {
+        GraphError::EdgeNotFound => 404,
+        GraphError::TooManyEdges
+        | GraphError::TooManyNodes
+        | GraphError::TooManyParents
+        | GraphError::TooManyChildren => 429,
+        GraphError::InvalidDomain | GraphError::InvalidConfidence | GraphError::InvalidSnapshot => {
+            400
+        }
+    };
+    json_error(stream, status, &error.to_string(), origin)
+}
+
+fn commit_graph_update(
+    state: &ApiState,
+    current: &mut std::sync::MutexGuard<'_, rpc_intel::graph::DomainDependencyGraph>,
+    updated: rpc_intel::graph::DomainDependencyGraph,
+) -> Result<(), String> {
+    if let Some(path) = &state.graph_path {
+        super::save_graph(path, &updated).map_err(|error| format!("saving graph: {error}"))?;
+    }
+    let policies = if state.graph_mode == rpc_intel::graph::GraphMode::Auto {
+        updated
+            .compile_policies(&state.router.get(), Default::default())
+            .policies
+            .into_iter()
+            .map(|(domain, policy)| (domain, policy.action))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    state.router.set_inherited_policies(policies);
+    **current = updated;
+    Ok(())
+}
+
 fn discovery_error(
     stream: TcpStream,
     error: rpc_intel::discovery::Error,
@@ -697,6 +1013,30 @@ pub(super) fn snapshot(
     parameter: Option<&str>,
 ) -> Option<Result<Value, &'static str>> {
     Some(Ok(match id {
+        "getPolicyMetrics" => {
+            let router = state.router.get();
+            let metrics = rpc_route::telemetry::snapshot();
+            let outbounds = state.outbounds.snapshot();
+            let (blocks, mismatches, failures) = outbounds.egress.counters();
+            json!({
+                "active_rules": router.len(), "mandatory_rules": router.mandatory_len(),
+                "predicate_compile_microseconds": router.compile_time().as_micros() as u64,
+                "flow_decisions": metrics.decisions, "strict_policy_blocks": metrics.strict_blocks,
+                "guard_authorization_blocks": blocks, "ip_mismatch_events": mismatches,
+                "verification_failures": failures, "reload_failures": metrics.reload_failures,
+                "match_latency": {
+                    "sample_every": 1024, "unit": "nanoseconds", "cumulative": false,
+                    "upper_bounds": rpc_route::telemetry::LATENCY_BOUNDS_NS.map(|bound| (bound != u64::MAX).then_some(bound)),
+                    "buckets": metrics.latency_buckets,
+                },
+                "decision_cache": {"enabled": false},
+                "snapshot_heap_bytes": null,
+                "heap_measurement": "policy_bench allocation instrumentation; not measured by the daemon",
+                "kernel_forwarding_coverage": null,
+                "kernel_coverage_measurement": "no general forwarding offload plan or kernel decision counter installed",
+                "counter_scope": "process-wide route calls; guard counters per guard generation; no domain labels",
+            })
+        }
         "getSubscription" => state
             .subscriptions
             .as_ref()
@@ -788,6 +1128,442 @@ fn dispatch(
     }
     let outbounds = state.outbounds.snapshot();
     let value = match operation.id {
+        "getSelectors" => {
+            let now = Instant::now();
+            json!({"groups": outbounds.passive_metrics().into_iter().map(|(name, members)| json!({
+                "name": name,
+                "members": members.into_iter().map(|(name, sample)| json!({
+                    "name": name, "rtt_ms": sample.rtt_ms, "jitter_ms": sample.jitter_ms,
+                    "throughput_bps": sample.throughput_bps, "success_rate": sample.success_rate,
+                    "active_connections": sample.active, "consecutive_errors": sample.errors,
+                    "age_seconds": sample.measured.map(|last| now.saturating_duration_since(last).as_secs()),
+                    "available": sample.available(now),
+                    "score": if sample.available(now) { Some(sample.score(now)) } else { None },
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>()})
+        }
+        "importClashPolicies" => {
+            let input = match body() {
+                Ok(input) => input,
+                Err(error) => return json_error(stream, 400, &error, origin),
+            };
+            let Some(text) = input["text"].as_str() else {
+                return json_error(stream, 400, "text must contain Clash rules", origin);
+            };
+            match crate::policy::import_clash(text) {
+                Ok(text) => {
+                    let document: Value = serde_json::from_str(&text).map_err(io::Error::other)?;
+                    json!({"text": text, "document": document})
+                }
+                Err(error) => return json_error(stream, 400, &error, origin),
+            }
+        }
+        "getEgress" => {
+            json!({"nodes": outbounds.egress.specs().map(|spec| json!({
+                "node": spec.node,
+                "endpoint": spec.endpoint.to_string(),
+                "expected_public_ips": spec.expected_ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "observed_public_ip": outbounds.egress.observation(&spec.node).and_then(|observation| observation.observed).map(|ip| ip.to_string()),
+                "verification_age_seconds": outbounds.egress.observation(&spec.node).and_then(|observation| observation.age).map(|age| age.as_secs()),
+                "verification_expires_in_seconds": outbounds.egress.observation(&spec.node).and_then(|observation| observation.expires_in).map(|remaining| remaining.as_secs()),
+                "verification_ttl_seconds": spec.ttl.as_secs(),
+                "status": outbounds.egress.status(&spec.node, &outbounds, Instant::now()).as_str(),
+                "ipv6": if spec.block_ipv6 { "block" } else { "verified" },
+                "direct": false, "fallback": false, "adaptive": false, "learning_override": false,
+            })).collect::<Vec<_>>()})
+        }
+        "getPolicies" => {
+            let Some(path) = state
+                .policy_config
+                .as_ref()
+                .and_then(|config| config.policies.as_ref())
+            else {
+                return send_json(
+                    stream,
+                    200,
+                    &json!({"configured": false, "text": ""}),
+                    origin,
+                );
+            };
+            match crate::policy::read_text(path) {
+                Ok(text) => {
+                    let document = crate::policy::Document::parse(&text)
+                        .ok()
+                        .and_then(|_| serde_saphyr::from_str::<Value>(&text).ok());
+                    json!({"configured": true, "text": text, "document": document})
+                }
+                _ => return json_error(stream, 500, "cannot read policy document", origin),
+            }
+        }
+        "validatePolicies" | "putPolicies" => {
+            let input = match body() {
+                Ok(input) => input,
+                Err(error) => return json_error(stream, 400, &error, origin),
+            };
+            let Some(text) = input["text"].as_str() else {
+                return json_error(
+                    stream,
+                    400,
+                    "text must contain YAML or JSON policies",
+                    origin,
+                );
+            };
+            let Some(config) = &state.policy_config else {
+                return json_error(stream, 409, "policy editing is not configured", origin);
+            };
+            let result = (|| -> Result<_, String> {
+                let document = crate::policy::Document::parse(text)?;
+                document.validate_outbounds(&outbounds)?;
+                let sources = rpc_route::Sources::load(
+                    config.geoip_file.as_deref(),
+                    config.geosite_file.as_deref(),
+                    &config.rule_providers,
+                    &document.references()?,
+                )?;
+                let mut router = document.router(&sources)?;
+                router.set_device_policies(config.device_policies.clone())?;
+                router.set_bound_interface(config.inbound_interface.as_deref());
+                crate::config::check_outbounds(&router, &outbounds)?;
+                outbounds.bind_rule_groups(&router);
+                let diagnostics = router.diagnostics().iter().map(|diagnostic| json!({"line": diagnostic.line, "message": diagnostic.message})).collect::<Vec<_>>();
+                let count = router.len();
+                if operation.id == "putPolicies" {
+                    let _writer = state.policy_writer.lock().unwrap();
+                    if document.guards.len() != outbounds.egress.specs().count()
+                        || document
+                            .guards
+                            .iter()
+                            .any(|next| !outbounds.egress.specs().any(|current| current == next))
+                    {
+                        return Err("locked-node constraint changes require a protected restart; nothing was applied".into());
+                    }
+                    let path = config
+                        .policies
+                        .as_ref()
+                        .ok_or("configure policies FILE before enabling dashboard edits")?;
+                    let persist = || crate::policy::persist(path, text);
+                    if router.has_egress_rules() || state.router.get().has_egress_rules() {
+                        rpc_net::stats::close_all();
+                    }
+                    if let Some(manager) = &state.subscriptions {
+                        manager.replace_router_persisted(router, persist)?;
+                    } else {
+                        persist()?;
+                        state.router.set(router);
+                    }
+                }
+                let view: Value =
+                    serde_saphyr::from_str(text).map_err(|error| error.to_string())?;
+                Ok(
+                    json!({"valid": true, "rules": count, "diagnostics": diagnostics, "document": view, "applied": operation.id == "putPolicies"}),
+                )
+            })();
+            match result {
+                Ok(value) => value,
+                Err(error) => return json_error(stream, 400, &error, origin),
+            }
+        }
+        "getGraphStats" => {
+            let graph = state.graph.lock().unwrap();
+            let stats = graph.stats();
+            let compiled = if state.graph_mode == rpc_intel::graph::GraphMode::Auto {
+                graph.compile_policies(&state.router.get(), Default::default())
+            } else {
+                Default::default()
+            };
+            json!({
+                "mode": state.graph_mode.as_str(),
+                "nodes": stats.nodes,
+                "edges": stats.edges,
+                "trusted_edges": stats.trusted_edges,
+                "confirmed_edges": stats.confirmed_edges,
+                "rejected_edges": stats.rejected_edges,
+                "inherited_domains": compiled.policies.len(),
+                "conflicts": compiled.conflicts.len(),
+                "visited_nodes": compiled.visited_nodes,
+                "compile_limited": compiled.limited,
+                "activity_observations": stats.activity_observations,
+            })
+        }
+        "listGraphNodes" => {
+            let (limit, offset) = match graph_pagination(&request.path) {
+                Ok(pagination) => pagination,
+                Err(error) => return json_error(stream, 400, error, origin),
+            };
+            let graph = state.graph.lock().unwrap();
+            let mut domains: Vec<_> = graph.domains().map(|(_, domain)| domain).collect();
+            domains.sort_unstable();
+            let total = domains.len();
+            json!({
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "domains": domains.into_iter().skip(offset).take(limit).collect::<Vec<_>>(),
+            })
+        }
+        "listGraphEdges" => {
+            let (limit, offset) = match graph_pagination(&request.path) {
+                Ok(pagination) => pagination,
+                Err(error) => return json_error(stream, 400, error, origin),
+            };
+            let graph = state.graph.lock().unwrap();
+            let mut edges: Vec<_> = graph.edges().collect();
+            edges.sort_by_key(|edge| edge.id);
+            let total = edges.len();
+            json!({
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "edges": edges.into_iter().skip(offset).take(limit)
+                    .map(|edge| graph_edge_value(&graph, edge)).collect::<Vec<_>>(),
+            })
+        }
+        "listGraphSuggestions" => {
+            let (limit, offset) = match graph_pagination(&request.path) {
+                Ok(pagination) => pagination,
+                Err(error) => return json_error(stream, 400, error, origin),
+            };
+            let graph = state.graph.lock().unwrap();
+            let mut edges: Vec<_> = graph
+                .edges()
+                .filter(|edge| {
+                    matches!(
+                        edge.status,
+                        rpc_intel::graph::EdgeStatus::Candidate
+                            | rpc_intel::graph::EdgeStatus::Suggested
+                    )
+                })
+                .collect();
+            edges.sort_by_key(|edge| edge.id);
+            let total = edges.len();
+            json!({
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "edges": edges.into_iter().skip(offset).take(limit)
+                    .map(|edge| graph_edge_value(&graph, edge)).collect::<Vec<_>>(),
+            })
+        }
+        "listGraphConflicts" => {
+            let graph = state.graph.lock().unwrap();
+            let conflicts = graph
+                .compile_policies(&state.router.get(), Default::default())
+                .conflicts;
+            json!({"conflicts": conflicts})
+        }
+        "exportGraph" => {
+            let graph = state.graph.lock().unwrap();
+            json!({
+                "format": "rpx-ddg-v1",
+                "nodes": graph.len(),
+                "edges": graph.edge_count(),
+                "data": graph.export(),
+            })
+        }
+        "importGraph" => {
+            let input = match body() {
+                Ok(input) => input,
+                Err(error) => return json_error(stream, 400, &error, origin),
+            };
+            let Some(data) = input.get("data").and_then(Value::as_str) else {
+                return json_error(stream, 400, "data must be a string", origin);
+            };
+            if data.len() > 32 << 20 {
+                return json_error(stream, 413, "graph import is too large", origin);
+            }
+            let updated = match rpc_intel::graph::DomainDependencyGraph::from_export(
+                data,
+                Default::default(),
+            ) {
+                Ok(graph) => graph,
+                Err(error) => return graph_error(stream, error, origin),
+            };
+            let mut graph = state.graph.lock().unwrap();
+            let nodes = updated.len();
+            let edges = updated.edge_count();
+            if let Err(error) = commit_graph_update(state, &mut graph, updated) {
+                return json_error(stream, 500, &error, origin);
+            }
+            json!({"nodes": nodes, "edges": edges})
+        }
+        "rebuildGraph" => {
+            let graph = state.graph.lock().unwrap();
+            let compiled = graph.compile_policies(&state.router.get(), Default::default());
+            let inherited = if state.graph_mode == rpc_intel::graph::GraphMode::Auto {
+                compiled
+                    .policies
+                    .iter()
+                    .map(|(domain, policy)| (domain.clone(), policy.action.clone()))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let count = inherited.len();
+            state.router.set_inherited_policies(inherited);
+            json!({
+                "inherited_domains": count,
+                "conflicts": compiled.conflicts,
+                "visited_nodes": compiled.visited_nodes,
+                "limited": compiled.limited,
+            })
+        }
+        "getGraphDomain" => {
+            let graph = state.graph.lock().unwrap();
+            let Some(id) = graph.domain_id(parameter.unwrap_or_default()) else {
+                return json_error(stream, 404, "domain not found", origin);
+            };
+            let domain = graph.domain(id).unwrap();
+            let parents: Vec<_> = graph
+                .parents(domain)
+                .into_iter()
+                .map(|edge| graph_edge_value(&graph, edge))
+                .collect();
+            let children: Vec<_> = graph
+                .children(domain)
+                .into_iter()
+                .map(|edge| graph_edge_value(&graph, edge))
+                .collect();
+            let route = state.router.get();
+            let explanation = route.route_explain(&RouteContext {
+                domain: Some(domain),
+                ..RouteContext::default()
+            });
+            let inherited = if state.graph_mode == rpc_intel::graph::GraphMode::Auto {
+                graph
+                    .compile_policies(&route, Default::default())
+                    .policies
+                    .remove(domain)
+            } else {
+                None
+            };
+            json!({
+                "domain": domain,
+                "parents": parents,
+                "children": children,
+                "policy": {
+                    "action": action_name(explanation.action),
+                    "source": explanation.steps.first().map_or("rule", |step| step.kind.as_str()),
+                    "root_domain": inherited.as_ref().map(|policy| policy.root_domain.as_str()),
+                    "confidence": inherited.as_ref().map(|policy| policy.confidence),
+                    "depth": inherited.as_ref().map(|policy| policy.depth),
+                    "path": inherited.as_ref().map(|policy| policy.path.clone()),
+                },
+            })
+        }
+        "addGraphEdge" => {
+            let input = match body() {
+                Ok(input) => input,
+                Err(error) => return json_error(stream, 400, &error, origin),
+            };
+            let (Some(parent), Some(child)) = (
+                input.get("parent").and_then(Value::as_str),
+                input.get("child").and_then(Value::as_str),
+            ) else {
+                return json_error(stream, 400, "parent and child must be domains", origin);
+            };
+            let confirmed = match input.get("confirmed") {
+                Some(value) => match value.as_bool() {
+                    Some(value) => value,
+                    None => return json_error(stream, 400, "confirmed must be a boolean", origin),
+                },
+                None => true,
+            };
+            let confidence = match input.get("confidence") {
+                Some(value) => match value.as_f64() {
+                    Some(value) if (0.0..=1.0).contains(&value) => Some(value as f32),
+                    _ => {
+                        return json_error(
+                            stream,
+                            400,
+                            "confidence must be between 0 and 1",
+                            origin,
+                        );
+                    }
+                },
+                None => None,
+            };
+            let mut graph = state.graph.lock().unwrap();
+            let mut updated = graph.clone();
+            if updated.edge_between(parent, child).is_some() {
+                return json_error(stream, 409, "dependency edge already exists", origin);
+            }
+            let id = match updated.observe(
+                parent,
+                child,
+                rpc_intel::graph::EdgeType::Manual,
+                rpc_intel::graph::EvidenceSource::Manual,
+                true,
+                unix_now(),
+            ) {
+                Ok(id) => id,
+                Err(error) => return graph_error(stream, error, origin),
+            };
+            if let Some(confidence) = confidence
+                && let Err(error) = updated.pin(id, confidence)
+            {
+                return graph_error(stream, error, origin);
+            }
+            if confirmed && let Err(error) = updated.confirm(id) {
+                return graph_error(stream, error, origin);
+            }
+            let edge_value = graph_edge_value(&updated, updated.edge(id).unwrap());
+            if let Err(error) = commit_graph_update(state, &mut graph, updated) {
+                return json_error(stream, 500, &error, origin);
+            }
+            edge_value
+        }
+        "confirmGraphEdge" | "rejectGraphEdge" | "pinGraphEdge" | "deleteGraphEdge" => {
+            let Some(id) = parameter.and_then(|id| id.parse::<rpc_intel::graph::EdgeId>().ok())
+            else {
+                return json_error(stream, 404, "dependency edge not found", origin);
+            };
+            let mut graph = state.graph.lock().unwrap();
+            let mut updated = graph.clone();
+            if operation.id == "deleteGraphEdge" {
+                if let Err(error) = updated.remove_edge(id) {
+                    return graph_error(stream, error, origin);
+                }
+                if let Err(error) = commit_graph_update(state, &mut graph, updated) {
+                    return json_error(stream, 500, &error, origin);
+                }
+                return send(stream, 204, "application/json", b"", origin);
+            }
+            let result = match operation.id {
+                "confirmGraphEdge" => updated.confirm(id),
+                "rejectGraphEdge" => updated.reject(id),
+                _ => {
+                    let input = match body() {
+                        Ok(input) => input,
+                        Err(error) => return json_error(stream, 400, &error, origin),
+                    };
+                    let Some(confidence) = input.get("confidence").and_then(Value::as_f64) else {
+                        return json_error(
+                            stream,
+                            400,
+                            "confidence must be between 0 and 1",
+                            origin,
+                        );
+                    };
+                    if !(0.0..=1.0).contains(&confidence) {
+                        return json_error(
+                            stream,
+                            400,
+                            "confidence must be between 0 and 1",
+                            origin,
+                        );
+                    }
+                    updated.pin(id, confidence as f32)
+                }
+            };
+            if let Err(error) = result {
+                return graph_error(stream, error, origin);
+            }
+            let edge_value = graph_edge_value(&updated, updated.edge(id).unwrap());
+            if let Err(error) = commit_graph_update(state, &mut graph, updated) {
+                return json_error(stream, 500, &error, origin);
+            }
+            edge_value
+        }
         "setSubscription" => {
             let Some(manager) = &state.subscriptions else {
                 return json_error(stream, 503, "Subscription management unavailable", origin);
@@ -869,11 +1645,11 @@ fn dispatch(
             let ip = |key: &str| -> Result<Option<IpAddr>, String> {
                 input
                     .get(key)
-                    .and_then(Value::as_str)
                     .map(|value| {
                         value
-                            .parse()
-                            .map_err(|_| format!("{key} is not an IP address"))
+                            .as_str()
+                            .and_then(|text| text.parse().ok())
+                            .ok_or_else(|| format!("{key} is not an IP address"))
                     })
                     .transpose()
             };
@@ -885,35 +1661,99 @@ fn dispatch(
             };
             let text = |key: &str| input.get(key).and_then(Value::as_str);
             let network = text("network");
-            if network.is_some_and(|network| !matches!(network, "tcp" | "udp")) {
-                return json_error(stream, 400, "network must be tcp or udp", origin);
+            if input.get("network").is_some() && !matches!(network, Some("tcp" | "udp" | "dns")) {
+                return json_error(stream, 400, "network must be tcp, udp or dns", origin);
             }
-            let port = match input
-                .get("port")
-                .map(|port| port.as_u64().and_then(|p| u16::try_from(p).ok()))
-            {
-                Some(None) => return json_error(stream, 400, "port must be 0-65535", origin),
-                Some(port) => port,
-                None => None,
+            let port = |key: &str| {
+                input
+                    .get(key)
+                    .map(|p| {
+                        p.as_u64()
+                            .and_then(|p| u16::try_from(p).ok())
+                            .ok_or_else(|| format!("{key} must be 0-65535"))
+                    })
+                    .transpose()
             };
-            let explanation = state.router.get().route_explain(&RouteContext {
-                domain: text("domain"),
+            let (destination_port, source_port) = match (port("port"), port("source_port")) {
+                (Ok(destination), Ok(source)) => (destination, source),
+                (Err(error), _) | (_, Err(error)) => {
+                    return json_error(stream, 400, &error, origin);
+                }
+            };
+            let route = state.router.get();
+            let utc_minute = match input.get("utc_minute") {
+                None => None,
+                Some(value) => match value.as_u64().filter(|minute| *minute < 1440) {
+                    Some(minute) => Some(minute as u16),
+                    None => return json_error(stream, 400, "utc_minute must be 0–1439", origin),
+                },
+            };
+            let explanation = route.route_explain(&RouteContext {
+                domain: text("domain").filter(|text| !text.is_empty()),
                 destination_ip,
                 source_ip,
-                destination_port: port,
+                destination_port,
+                source_port,
                 network,
-                device: text("device"),
+                device: text("device").filter(|text| !text.is_empty()),
+                process_name: text("process_name").filter(|text| !text.is_empty()),
+                interface: text("interface").filter(|text| !text.is_empty()),
+                service: text("service").filter(|text| !text.is_empty()),
+                utc_minute,
                 ..RouteContext::default()
             });
+            let guard = match &explanation.action {
+                rpc_route::Action::Strict(node) => Some((
+                    node.clone(),
+                    outbounds.egress.status(node, &outbounds, Instant::now()),
+                )),
+                _ => None,
+            };
+            let metadata = explanation
+                .selected_rule
+                .and_then(|index| route.policy_metadata(index));
+            let strict = explanation.source == rpc_route::DecisionSource::Strict;
+            let action = action_name(explanation.action);
+            let chain = match (action.as_str(), &guard) {
+                (_, Some((node, status))) if *status == rpc_net::egress::GuardStatus::Active => {
+                    outbounds.preview_chain(&format!("node:{node}"))
+                }
+                (_, Some((_, status))) => Err(status.as_str().to_owned()),
+                ("DIRECT" | "REJECT" | "DROP", _) => Ok(vec![action.clone()]),
+                _ => outbounds.preview_chain(&action),
+            };
+            let egress = guard.as_ref().and_then(|(node, _)| {
+                let spec = outbounds.egress.specs().find(|spec| &spec.node == node)?;
+                Some(json!({
+                    "node": node, "endpoint": spec.endpoint.to_string(),
+                    "expected_public_ips": spec.expected_ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "observed_public_ip": outbounds.egress.observation(node).and_then(|observation| observation.observed).map(|ip| ip.to_string()),
+                    "verification_expires_in_seconds": outbounds.egress.observation(node).and_then(|observation| observation.expires_in).map(|remaining| remaining.as_secs()),
+                }))
+            });
             json!({
-                "action": action_name(explanation.action),
+                "action": action,
                 "selected_rule": explanation.selected_rule,
+                "source": explanation.source.as_str(),
+                "chain": chain.as_ref().ok(),
+                "chain_error": chain.as_ref().err(),
+                "decision": if chain.is_err() || matches!(action.as_str(), "REJECT" | "DROP") { "BLOCK" } else { "ALLOW_AT_ADMISSION" },
+                "egress": egress,
+                "policy_id": metadata.map(|(id, _)| id).or_else(|| if strict { explanation.steps.first().map(|step| step.payload.as_str()) } else { None }),
+                "priority": metadata.map(|(_, priority)| priority),
+                "constraints": strict.then(|| json!({"direct": false, "fallback": false, "adaptive": false, "learning_override": false})),
+                "guard_status": guard.as_ref().map(|(_, status)| status.as_str()).or(if strict { Some("BLOCKED") } else { None }),
+                "kernel_execution": if guard.is_some() { "endpoint-guard; userspace policy match" } else { "userspace policy match; no equivalent forwarding plan installed" },
                 "steps": explanation.steps.iter().map(|step| json!({
                     "rule": step.rule_index,
                     "line": step.line,
                     "kind": step.kind,
+                    "payload": step.payload,
                     "matched": step.matched,
                     "selected": step.selected,
+                    "bypassed": step.bypassed,
+                    "status": step.status.as_str(),
+                    "conditions": step.conditions.iter().map(explain_condition).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
             })
         }

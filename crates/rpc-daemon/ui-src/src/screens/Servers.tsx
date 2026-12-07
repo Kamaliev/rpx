@@ -5,7 +5,7 @@ import { Err, Field, Head, Table } from "../ui";
 
 type Subscription =
   | { configured: false }
-  | { configured: true; group: string; interval_seconds: number; nodes: number; error: string | null; removable: boolean };
+  | { configured: true; group: string; interval_seconds: number; nodes: number; error: string | null; last_success: number | null; removable: boolean };
 type Server = { name: string; type: string; address: string };
 type Servers = { group: string; servers: Server[] };
 type Proxy = { name: string; type: string; all: string[]; now: string };
@@ -107,7 +107,12 @@ function Sources({ onChange }: { onChange: () => void }) {
     ...(sub ? [[
       <b>{sub.group}</b>,
       "Subscription",
-      <span>{nodes(sub.nodes)} · every {intervalText(sub.interval_seconds)}</span>,
+      <div>
+        <span>{nodes(sub.nodes)} · every {intervalText(sub.interval_seconds)}</span>
+        <div className="muted">{sub.last_success == null
+          ? "Waiting for first successful refresh"
+          : `Last successful refresh ${new Date(sub.last_success * 1000).toLocaleString()}`}</div>
+      </div>,
       <div className="row">
         <button onClick={() => { setEditing(!editing); setAdding(null); }}>{editing ? "Cancel" : "Edit"}</button>
         {sub.removable && <button className="danger" disabled={remove.pending} onClick={() => removeSource("subscription " + sub.group, "/subscription")}>Remove</button>}

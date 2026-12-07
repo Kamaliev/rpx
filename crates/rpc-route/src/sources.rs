@@ -1,37 +1,64 @@
+use super::{
+    CompiledRule,
+    conditions::{Condition, Predicate},
+};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 #[derive(Clone, Debug, Default)]
 pub struct RuleReferences {
-    pub geoip: HashSet<String>,
-    pub geosite: HashSet<String>,
+    geoip: HashSet<String>,
+    geosite: HashSet<String>,
     pub rule_sets: HashSet<String>,
+    locations: HashMap<(&'static str, String), String>,
 }
 
 impl RuleReferences {
-    pub fn parse(text: &str) -> Self {
-        let mut refs = Self::default();
-        for raw in text.lines() {
-            let line = raw.split('#').next().unwrap_or("").trim();
-            let mut parts = line.split(',').map(str::trim);
-            let Some(kind) = parts.next() else { continue };
-            let Some(value) = parts.next() else { continue };
-            let target = match kind.to_ascii_uppercase().as_str() {
-                "GEOIP" => &mut refs.geoip,
-                "GEOSITE" => &mut refs.geosite,
-                "RULE-SET" => &mut refs.rule_sets,
-                "ASN" => {
-                    let upper = value.to_ascii_uppercase();
-                    let value = upper.strip_prefix("AS").unwrap_or(value).to_owned();
-                    refs.geoip.insert(format!("AS{value}"));
-                    continue;
-                }
-                _ => continue,
-            };
-            target.insert(value.trim_start_matches('.').to_ascii_lowercase());
+    pub fn extend(&mut self, other: &Self) {
+        self.geoip.extend(other.geoip.iter().cloned());
+        self.geosite.extend(other.geosite.iter().cloned());
+        self.rule_sets.extend(other.rule_sets.iter().cloned());
+        self.locations.extend(other.locations.clone());
+    }
+    pub(super) fn add(&mut self, kind: &str, value: &str, location: &str) {
+        let (source, target, key) = match kind {
+            "GEOIP" => (
+                "GEOIP",
+                &mut self.geoip,
+                value.trim_matches('.').to_ascii_lowercase(),
+            ),
+            "GEOSITE" => (
+                "GEOSITE",
+                &mut self.geosite,
+                value.trim_matches('.').to_ascii_lowercase(),
+            ),
+            "RULE-SET" => (
+                "RULE-SET",
+                &mut self.rule_sets,
+                value.trim_matches('.').to_ascii_lowercase(),
+            ),
+            "ASN" | "IP-ASN" => {
+                let value = value.to_ascii_lowercase();
+                let value = value.strip_prefix("as").unwrap_or(&value);
+                let key = value
+                    .parse::<u32>()
+                    .map_or_else(|_| format!("as{value}"), |asn| format!("as{asn}"));
+                ("GEOIP", &mut self.geoip, key)
+            }
+            _ => return,
+        };
+        target.insert(key.clone());
+        self.locations
+            .entry((source, key))
+            .or_insert_with(|| location.to_owned());
+    }
+
+    fn error(&self, source: &'static str, name: &str, error: impl std::fmt::Display) -> String {
+        match self.locations.get(&(source, name.to_owned())) {
+            Some(location) => format!("{location}: {error}"),
+            None => error.to_string(),
         }
-        refs
     }
 }
 
@@ -41,6 +68,7 @@ pub enum SourceRule {
     DomainSuffix(Box<str>),
     DomainKeyword(Box<str>),
     Cidr(Box<str>),
+    Complex(Condition),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -59,48 +87,50 @@ impl Sources {
         refs: &RuleReferences,
     ) -> Result<Self, String> {
         let mut sources = Self::default();
-        if let Some(path) = geoip_path.filter(|_| !refs.geoip.is_empty()) {
-            let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            sources.geoip =
-                load_geoip(&bytes, &refs.geoip).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut refs = refs.clone();
+        let mut names: Vec<_> = refs.rule_sets.iter().cloned().collect();
+        names.sort_unstable();
+        for name in names {
+            load_provider(
+                &name,
+                providers,
+                &mut refs,
+                &mut sources.rule_sets,
+                &mut Vec::new(),
+            )?;
+        }
+        if let Some(first) = refs.geoip.iter().min() {
+            let error = |message: String| refs.error("GEOIP", first, message);
+            let path =
+                geoip_path.ok_or_else(|| error("GEOIP/ASN rules require geoip-file".into()))?;
+            let bytes = fs::read(path).map_err(|e| error(format!("{}: {e}", path.display())))?;
+            sources.geoip = load_geoip(&bytes, &refs.geoip)
+                .map_err(|e| error(format!("{}: {e}", path.display())))?;
             for wanted in &refs.geoip {
                 if !sources.geoip.contains_key(wanted) {
-                    return Err(format!(
-                        "{}: GeoIP category {wanted:?} not found",
-                        path.display()
+                    return Err(refs.error(
+                        "GEOIP",
+                        wanted,
+                        format!("{}: GeoIP category {wanted:?} not found", path.display()),
                     ));
                 }
             }
         }
-        if let Some(path) = geosite_path.filter(|_| !refs.geosite.is_empty()) {
-            let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(first) = refs.geosite.iter().min() {
+            let error = |message: String| refs.error("GEOSITE", first, message);
+            let path =
+                geosite_path.ok_or_else(|| error("GEOSITE rules require geosite-file".into()))?;
+            let bytes = fs::read(path).map_err(|e| error(format!("{}: {e}", path.display())))?;
             sources.geosite = load_geosite(&bytes, &refs.geosite)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+                .map_err(|e| error(format!("{}: {e}", path.display())))?;
             for wanted in &refs.geosite {
                 if !sources.geosite.contains_key(wanted) {
-                    return Err(format!(
-                        "{}: GeoSite category {wanted:?} not found",
-                        path.display()
+                    return Err(refs.error(
+                        "GEOSITE",
+                        wanted,
+                        format!("{}: GeoSite category {wanted:?} not found", path.display()),
                     ));
                 }
-            }
-        }
-        for (name, behavior, format, path) in providers {
-            let key = name.to_ascii_lowercase();
-            if !refs.rule_sets.contains(&key) {
-                continue;
-            }
-            let text = fs::read_to_string(path)
-                .map_err(|e| format!("provider {name} {}: {e}", path.display()))?;
-            sources.rule_sets.insert(
-                key,
-                parse_provider(&text, behavior, format)
-                    .map_err(|e| format!("provider {name} {}: {e}", path.display()))?,
-            );
-        }
-        for name in &refs.rule_sets {
-            if !sources.rule_sets.contains_key(name) {
-                return Err(format!("rule-set provider {name:?} is not configured"));
             }
         }
         sources.retained_entries = sources.geoip.values().map(Vec::len).sum::<usize>()
@@ -108,6 +138,98 @@ impl Sources {
             + sources.rule_sets.values().map(Vec::len).sum::<usize>();
         Ok(sources)
     }
+}
+
+type ProviderFile = (String, String, String, std::path::PathBuf);
+
+fn source_references(
+    rule: &CompiledRule,
+    refs: &mut RuleReferences,
+    location: &str,
+) -> Vec<String> {
+    match rule {
+        CompiledRule::RuleSet(name) => {
+            refs.add("RULE-SET", name, location);
+            vec![name.to_string()]
+        }
+        CompiledRule::GeoIp(name) => {
+            refs.add("GEOIP", name, location);
+            Vec::new()
+        }
+        CompiledRule::GeoSite(name) => {
+            refs.add("GEOSITE", name, location);
+            Vec::new()
+        }
+        CompiledRule::Asn(asn) => {
+            refs.add("ASN", &asn.to_string(), location);
+            Vec::new()
+        }
+        CompiledRule::Logic(op, children) => children
+            .iter()
+            .enumerate()
+            .flat_map(|(i, child)| {
+                source_references(
+                    &child.rule,
+                    refs,
+                    &format!("{location}: {} condition {}", op.name(), i + 1),
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn load_provider(
+    key: &str,
+    providers: &[ProviderFile],
+    refs: &mut RuleReferences,
+    loaded: &mut HashMap<String, Vec<SourceRule>>,
+    ancestors: &mut Vec<String>,
+) -> Result<(), String> {
+    if ancestors.iter().any(|name| name == key) || ancestors.len() >= 32 {
+        return Err(refs.error(
+            "RULE-SET",
+            key,
+            format!(
+                "invalid rule-set nesting: {} -> {key}",
+                ancestors.join(" -> ")
+            ),
+        ));
+    }
+    if loaded.contains_key(key) {
+        return Ok(());
+    }
+    let Some((name, behavior, format, path)) = providers
+        .iter()
+        .find(|entry| entry.0.eq_ignore_ascii_case(key))
+    else {
+        return Err(refs.error(
+            "RULE-SET",
+            key,
+            format!("rule-set provider {key:?} is not configured"),
+        ));
+    };
+    let error = |e: &dyn std::fmt::Display| {
+        refs.error(
+            "RULE-SET",
+            key,
+            format!("provider {name} {}: {e}", path.display()),
+        )
+    };
+    let text = fs::read_to_string(path).map_err(|e| error(&e))?;
+    let rules = parse_provider(&text, behavior, format).map_err(|e| error(&e))?;
+    ancestors.push(key.to_owned());
+    for (i, rule) in rules.iter().enumerate() {
+        if let SourceRule::Complex(condition) = rule {
+            let location = format!("provider {name:?} entry {}", i + 1);
+            for dependency in source_references(&condition.rule, refs, &location) {
+                load_provider(&dependency, providers, refs, loaded, ancestors)?;
+            }
+        }
+    }
+    ancestors.pop();
+    loaded.insert(key.to_owned(), rules);
+    Ok(())
 }
 
 fn parse_provider(text: &str, behavior: &str, format: &str) -> Result<Vec<SourceRule>, String> {
@@ -118,7 +240,7 @@ fn parse_provider(text: &str, behavior: &str, format: &str) -> Result<Vec<Source
     }
     let mut payload = false;
     let mut rules = Vec::new();
-    for raw in text.lines() {
+    for (i, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -162,10 +284,19 @@ fn parse_provider(text: &str, behavior: &str, format: &str) -> Result<Vec<Source
                     (Some(kind), [_, value]) if kind == "DOMAIN-KEYWORD" => {
                         SourceRule::DomainKeyword(value.to_ascii_lowercase().into())
                     }
-                    (Some(kind), [_, value]) if kind == "IP-CIDR" || kind == "IP-CIDR6" => {
+                    (Some(kind), [_, value] | [_, value, "no-resolve"])
+                        if kind == "IP-CIDR" || kind == "IP-CIDR6" =>
+                    {
                         SourceRule::Cidr((*value).into())
                     }
-                    _ => return Err(format!("unsupported classical provider entry {value:?}")),
+                    _ => {
+                        let error = |e: String| format!("line {}: {e}", i + 1);
+                        let predicate = Predicate::provider_entry(value).map_err(error)?;
+                        SourceRule::Complex(Condition {
+                            payload: predicate.display_payload(),
+                            rule: predicate.compile().map_err(error)?,
+                        })
+                    }
                 };
                 rules.push(rule);
             }

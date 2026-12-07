@@ -1,7 +1,21 @@
 #!/bin/sh
 [ -z "${IPKG_INSTROOT:-}" ] || exit 0
-rm -f /opt/var/run/rpx.pid /opt/var/run/rpx.interception /opt/var/run/rpx-first-run.conf
-# opkg sets PKG_UPGRADE while replacing the previous package.
-if [ "${PKG_UPGRADE:-0}" != 1 ] && [ "${1:-}" != upgrade ]; then
-  rm -f /opt/var/run/rpx.was-running /opt/var/run/rpx.was-stopped
+umask 077
+if [ "${PKG_UPGRADE:-0}" = 1 ] || [ "${1:-}" = upgrade ]; then
+  # Config, token, durable status/LKG/recovery and generation all survive.
+  rm -f /opt/var/run/rpx-first-run.conf
+  exit 0
 fi
+
+# Deliberate removal alone clears runtime, durable lifecycle and recovery data.
+rm -f /opt/var/run/rpx.pid /opt/var/run/rpx.supervisor.pid \
+  /opt/var/run/rpx.daemon.identity /opt/var/run/rpx.supervisor.identity \
+  /opt/var/run/rpx.interception /opt/var/run/rpx.generation \
+  /opt/var/run/rpx.intentional /opt/var/run/rpx-first-run.conf \
+  /opt/var/run/rpx.was-running /opt/var/run/rpx.was-stopped
+rm -rf /opt/var/run/rpx.lock
+rm -f /opt/var/lib/rpx/lifecycle.status /opt/var/lib/rpx/policy.last-good \
+  /opt/var/lib/rpx/policy.recovery
+rmdir /opt/var/lib/rpx 2>/dev/null || :
+rm -f /opt/var/log/rpx.log
+exit 0

@@ -16,6 +16,8 @@ mod system;
 mod ui;
 
 pub struct ApiState {
+    pub policy_config: Option<crate::config::Config>,
+    pub policy_writer: std::sync::Mutex<()>,
     pub started: std::time::Instant,
     pub router: Live,
     pub outbounds: Outbounds,
@@ -33,6 +35,9 @@ pub struct ApiState {
     pub kb: Arc<std::sync::Mutex<rpc_intel::kb::KnowledgeBase>>,
     pub kb_path: Option<std::path::PathBuf>,
     pub adaptive: Arc<rpc_intel::adaptive::Adaptive>,
+    pub graph: Arc<std::sync::Mutex<rpc_intel::graph::DomainDependencyGraph>>,
+    pub graph_path: Option<std::path::PathBuf>,
+    pub graph_mode: rpc_intel::graph::GraphMode,
 }
 
 struct Producer<'a>(&'a AtomicUsize);
@@ -63,6 +68,18 @@ impl ApiState {
         self
     }
 
+    pub fn with_domain_graph(
+        mut self,
+        graph: Arc<std::sync::Mutex<rpc_intel::graph::DomainDependencyGraph>>,
+        path: Option<std::path::PathBuf>,
+        mode: rpc_intel::graph::GraphMode,
+    ) -> Self {
+        self.graph = graph;
+        self.graph_path = path;
+        self.graph_mode = mode;
+        self
+    }
+
     pub fn new(
         router: Live,
         outbounds: Outbounds,
@@ -70,6 +87,8 @@ impl ApiState {
         rule_providers: Vec<(String, String, String)>,
     ) -> Self {
         Self {
+            policy_config: None,
+            policy_writer: std::sync::Mutex::new(()),
             started: std::time::Instant::now(),
             router,
             outbounds,
@@ -86,6 +105,11 @@ impl ApiState {
             ))),
             kb_path: None,
             adaptive: Arc::new(rpc_intel::adaptive::Adaptive::new(Default::default())),
+            graph: Arc::new(std::sync::Mutex::new(
+                rpc_intel::graph::DomainDependencyGraph::default(),
+            )),
+            graph_path: None,
+            graph_mode: rpc_intel::graph::GraphMode::Off,
             learning: Arc::new(rpc_intel::learning::Engine::new(
                 rpc_intel::learning::Limits::default(),
                 Box::new(TemporaryPolicy),
@@ -118,6 +142,78 @@ pub fn save_kb(path: &std::path::Path, kb: &rpc_intel::kb::KnowledgeBase) -> io:
     file.write_all(kb.export().as_bytes())?;
     file.sync_all()?;
     std::fs::rename(tmp, path)
+}
+
+pub fn load_graph(
+    path: &std::path::Path,
+    config: rpc_intel::graph::GraphConfig,
+) -> Result<(rpc_intel::graph::DomainDependencyGraph, usize), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((rpc_intel::graph::DomainDependencyGraph::new(config), 0));
+        }
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    if text.len() > 32 << 20 {
+        return Err(format!("{}: graph snapshot is too large", path.display()));
+    }
+    let Some((payload, checksum_line)) = text.rsplit_once("SHA1\t") else {
+        return Err(format!(
+            "{}: graph snapshot checksum missing",
+            path.display()
+        ));
+    };
+    let Some(checksum) = checksum_line.strip_suffix('\n') else {
+        return Err(format!(
+            "{}: malformed graph snapshot checksum",
+            path.display()
+        ));
+    };
+    let expected = format!("{:x}", Sha1::digest(payload.as_bytes()));
+    if checksum != expected {
+        return Err(format!(
+            "{}: graph snapshot checksum mismatch",
+            path.display()
+        ));
+    }
+    let graph = rpc_intel::graph::DomainDependencyGraph::from_export(payload, config)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let edges = graph.edge_count();
+    Ok((graph, edges))
+}
+
+pub fn save_graph(
+    path: &std::path::Path,
+    graph: &rpc_intel::graph::DomainDependencyGraph,
+) -> io::Result<()> {
+    let payload = graph.export();
+    let checksum = format!("{:x}", Sha1::digest(payload.as_bytes()));
+    let mut contents = payload;
+    contents.push_str("SHA1\t");
+    contents.push_str(&checksum);
+    contents.push('\n');
+
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = std::path::PathBuf::from(temporary);
+    let result = (|| {
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)?;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
 }
 
 /// Bridges the dial path to the adaptive engine; rules point at `outbound`.
@@ -524,9 +620,10 @@ fn proxy_route(stream: TcpStream, request: Request, state: &ApiState) -> io::Res
             Ok(params) => params,
             Err(error) => return json_error(stream, 400, &error, origin),
         };
-        let members = outbounds
-            .candidates(name)
-            .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))?;
+        let members = match outbounds.candidates(name) {
+            Ok(members) => members,
+            Err(_) => return json_error(stream, 504, "No usable proxy members", origin),
+        };
         let best = members
             .iter()
             .filter_map(|member| outbounds.probe_url(member, &url, timeout))
@@ -685,6 +782,13 @@ fn proxy_value(name: &str, group: &rpc_net::serve::ProxyGroup) -> Value {
         ProxyGroupKind::Select => "Selector",
         ProxyGroupKind::UrlTest => "URLTest",
         ProxyGroupKind::Fallback => "Fallback",
+        ProxyGroupKind::Throughput => "HighestThroughput",
+        ProxyGroupKind::LeastLoaded => "LeastLoaded",
+        ProxyGroupKind::Weighted => "Weighted",
+        ProxyGroupKind::StickyDevice => "StickyDevice",
+        ProxyGroupKind::StickyService => "StickyService",
+        ProxyGroupKind::ConsistentHash => "ConsistentHash",
+        ProxyGroupKind::Adaptive => "Adaptive",
     };
     json!({
         "name": name,
@@ -719,7 +823,9 @@ fn action_name(action: Action) -> String {
     match action {
         Action::Direct => "DIRECT".into(),
         Action::Reject => "REJECT".into(),
-        Action::Outbound(name) => name,
+        Action::Drop => "DROP".into(),
+        Action::Outbound(name) => name.to_string(),
+        Action::Strict(node) => format!("STRICT:{node}"),
     }
 }
 
@@ -768,7 +874,7 @@ fn connections(state: &ApiState) -> Value {
                 "upload": info.meter.up(),
                 "download": info.meter.down(),
                 "start": rfc3339(info.started),
-                "chains": info.chain,
+                "chains": info.chain(),
                 "rule": summary.as_ref().map_or("Policy", |rule| rule.kind.as_str()),
                 "rulePayload": summary.as_ref().map_or("", |rule| rule.payload.as_str()),
                 "ruleLine": summary.as_ref().map(|rule| rule.line),
@@ -994,6 +1100,12 @@ mod tests {
     }
 
     fn start_api_with_state() -> (std::net::SocketAddr, String, Arc<ApiState>) {
+        start_api_with_policy(None)
+    }
+
+    fn start_api_with_policy(
+        config: Option<crate::config::Config>,
+    ) -> (std::net::SocketAddr, String, Arc<ApiState>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let token = "0123456789abcdef0123456789abcdef".to_string();
@@ -1002,7 +1114,7 @@ mod tests {
             ProxyGroupKind::Select,
             vec!["one".into(), "two".into()],
         );
-        let state = Arc::new(ApiState::new(
+        let mut state = ApiState::new(
             Live::new(rpc_route::Router::all(Action::Direct)),
             Outbounds {
                 groups: Arc::new(HashMap::from([("choice".into(), Arc::new(group))])),
@@ -1010,7 +1122,9 @@ mod tests {
             },
             "splice".into(),
             vec![("ads".into(), "domain".into(), "text".into())],
-        ));
+        );
+        state.policy_config = config;
+        let state = Arc::new(state);
         let server_state = Arc::clone(&state);
         std::thread::spawn(move || serve(listener, security, server_state).unwrap());
         (address, token, state)
@@ -1047,6 +1161,68 @@ mod tests {
             .unwrap()
             .to_string();
         (status, body)
+    }
+
+    #[test]
+    fn policy_editor_validates_persists_and_never_publishes_invalid_input() {
+        let path = std::env::temp_dir().join(format!(
+            "rpx-policy-api-{}-{:x}.json",
+            std::process::id(),
+            u64::from_ne_bytes(rpc_platform::random_bytes::<8>().unwrap())
+        ));
+        let original = "version: 2\nrules: []";
+        std::fs::write(&path, original).unwrap();
+        let (address, token, state) = start_api_with_policy(Some(crate::config::Config {
+            policies: Some(path.clone()),
+            ..Default::default()
+        }));
+        let text = "version: 2\ndefault: {type: reject}\nrules:\n - id: video\n   match: {domain_suffix: video.test}\n   action: {type: direct}\n";
+        let payload = json!({"text": text}).to_string();
+        assert_eq!(
+            request(
+                address,
+                &token,
+                "POST",
+                "/api/v1/policies/validate",
+                &payload
+            )
+            .0,
+            200
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            state.router.get().route_domain("unmatched.test"),
+            Action::Direct
+        );
+        assert_eq!(
+            request(address, &token, "PUT", "/api/v1/policies", &payload).0,
+            200
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(
+            state.router.get().route_domain("unmatched.test"),
+            Action::Reject
+        );
+        assert_eq!(
+            state.router.get().route_domain("a.video.test"),
+            Action::Direct
+        );
+        let bad = json!({"text": "version: 2\nrules: [{id: invalid, match: {domain_regex: '['}, action: {type: direct}}]"}).to_string();
+        assert_eq!(
+            request(address, &token, "PUT", "/api/v1/policies", &bad).0,
+            400
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(
+            state.router.get().route_domain("unmatched.test"),
+            Action::Reject
+        );
+        let (_, exported) = request(address, &token, "GET", "/api/v1/policies", "");
+        assert_eq!(
+            serde_json::from_str::<Value>(&exported).unwrap()["document"]["rules"][0]["id"],
+            "video"
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1455,8 +1631,51 @@ mod tests {
     }
 
     #[test]
+    fn domain_graph_snapshot_roundtrips_and_detects_corruption() {
+        let path = std::env::temp_dir().join(format!("rpx-graph-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut graph = rpc_intel::graph::DomainDependencyGraph::default();
+        let id = graph
+            .observe(
+                "root.example",
+                "child.example",
+                rpc_intel::graph::EdgeType::Manual,
+                rpc_intel::graph::EvidenceSource::Manual,
+                true,
+                100,
+            )
+            .unwrap();
+        graph.confirm(id).unwrap();
+        save_graph(&path, &graph).unwrap();
+        let (loaded, edge_count) = load_graph(&path, Default::default()).unwrap();
+        assert_eq!(edge_count, 1);
+        assert_eq!(
+            loaded
+                .edge_between("root.example", "child.example")
+                .unwrap()
+                .status,
+            rpc_intel::graph::EdgeStatus::Confirmed
+        );
+        std::fs::write(
+            &path,
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("root.example", "evil.example"),
+        )
+        .unwrap();
+        assert!(load_graph(&path, Default::default()).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn rest_v1_serves_every_documented_operation() {
-        let (address, token) = start_api();
+        let (address, token, state) = start_api_with_state();
+        state
+            .graph
+            .lock()
+            .unwrap()
+            .record_activity("example.com")
+            .unwrap();
         let (status, body) = request(address, &token, "GET", "/api/v1/openapi.json", "");
         assert_eq!(status, 200);
         let document: Value = serde_json::from_str(&body).unwrap();
@@ -1465,14 +1684,22 @@ mod tests {
             let path = operation
                 .path
                 .replace("{name}", "choice")
-                .replace("{id}", "999999999");
+                .replace("{id}", "999999999")
+                .replace("{domain}", "example.com");
             let payload = match operation.id {
                 "selectProxy" => r#"{"name":"two"}"#,
                 "addServer" => r#"{"link":"socks5://127.0.0.1:1080"}"#,
+                "addGraphEdge" => r#"{"parent":"example.com","child":"child.example"}"#,
+                "pinGraphEdge" => r#"{"confidence":0.95}"#,
+                "importGraph" => r#"{"data":"RPX-DDG\t1\nN\t0\texample.com\t1\n"}"#,
                 "explainRoute" => r#"{"domain":"example.com","port":443,"network":"tcp"}"#,
                 "startLearningSession" => r#"{"device":"walk-dev","outbound":"choice"}"#,
                 "createDiscovery" | "discoverPassive" => "{}",
                 "submitObservations" => r#"{"domains":[]}"#,
+                "validatePolicies" | "putPolicies" => r#"{"text":"version: 2\nrules: []"}"#,
+                "importClashPolicies" => {
+                    r#"{"text":"DOMAIN-SUFFIX,example.test,DIRECT\nMATCH,REJECT"}"#
+                }
                 "importKnowledgeBase" => r#"{"data":"a.example\tsvc\t0.5\t9999999999\n"}"#,
                 _ => "",
             };
@@ -1488,10 +1715,16 @@ mod tests {
                 "setSubscription" | "deleteSubscription" | "addServer" | "deleteServer"
             ) {
                 503
+            } else if matches!(operation.id, "validatePolicies" | "putPolicies") {
+                409
             } else if operation.id == "closeConnection"
                 || ((operation.path.starts_with("/learning/sessions/")
                     || operation.path.starts_with("/discovery/"))
                     && path.contains("999999999"))
+                || matches!(
+                    operation.id,
+                    "confirmGraphEdge" | "rejectGraphEdge" | "pinGraphEdge" | "deleteGraphEdge"
+                )
             {
                 404
             } else {
@@ -1692,6 +1925,97 @@ mod tests {
                 assert!(!response.contains("Access-Control-Allow-Origin"));
             }
         }
+    }
+
+    #[test]
+    fn confirmed_graph_edge_updates_live_routes_and_deletion_removes_inheritance() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let token = "0123456789abcdef0123456789abcdef".to_string();
+        let security = ApiSecurity::new(token.clone(), [address.to_string()]).unwrap();
+        let router =
+            rpc_route::Router::parse("DOMAIN,service.example,proxy\nMATCH,DIRECT").unwrap();
+        let mut api_state = ApiState::new(
+            Live::new(router),
+            Outbounds::default(),
+            "splice".into(),
+            Vec::new(),
+        );
+        api_state.graph_mode = rpc_intel::graph::GraphMode::Auto;
+        let state = Arc::new(api_state);
+        let server_state = Arc::clone(&state);
+        std::thread::spawn(move || serve(listener, security, server_state).unwrap());
+
+        let (status, body) = request(
+            address,
+            &token,
+            "POST",
+            "/api/v1/graph/edges",
+            r#"{"parent":"service.example","child":"cdn.example"}"#,
+        );
+        assert_eq!(status, 201, "{body}");
+        let edge_id = serde_json::from_str::<Value>(&body).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let context = rpc_route::RouteContext {
+            domain: Some("cdn.example"),
+            ..rpc_route::RouteContext::default()
+        };
+        assert_eq!(
+            state.router.get().route(&context),
+            Action::Outbound("proxy".into())
+        );
+        let (status, body) = request(
+            address,
+            &token,
+            "DELETE",
+            &format!("/api/v1/graph/edges/{edge_id}"),
+            "",
+        );
+        assert_eq!(status, 204, "{body}");
+        assert_eq!(state.router.get().route(&context), Action::Direct);
+    }
+
+    #[test]
+    fn graph_edges_are_available_through_authenticated_management_api() {
+        let (address, token) = start_api();
+        let (status, body) = request(
+            address,
+            &token,
+            "POST",
+            "/api/v1/graph/edges",
+            r#"{"parent":"root.example","child":"cdn.example"}"#,
+        );
+        assert_eq!(status, 201, "{body}");
+        let edge_id = serde_json::from_str::<Value>(&body).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let (status, body) = request(address, &token, "GET", "/api/v1/graph/stats", "");
+        assert_eq!(status, 200, "{body}");
+        let stats: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(stats["edges"], 1);
+        let (status, body) = request(
+            address,
+            &token,
+            "GET",
+            "/api/v1/graph/domain/cdn.example",
+            "",
+        );
+        assert_eq!(status, 200, "{body}");
+        let domain: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(domain["parents"][0]["id"], edge_id);
+        let (status, _) = request(
+            address,
+            &token,
+            "POST",
+            &format!("/api/v1/graph/edges/{edge_id}/reject"),
+            "",
+        );
+        assert_eq!(status, 200);
+        let (status, body) = request(address, &token, "GET", "/api/v1/graph/edges", "");
+        assert_eq!(status, 200, "{body}");
+        let edges: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(edges["edges"][0]["status"], "rejected");
     }
 
     #[test]

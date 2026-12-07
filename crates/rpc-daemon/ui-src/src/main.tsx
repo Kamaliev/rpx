@@ -13,6 +13,7 @@ import FakeIp from "./screens/FakeIp";
 import Logs from "./screens/Logs";
 import Learning from "./screens/Learning";
 import Discovery from "./screens/Discovery";
+import DomainGraph from "./screens/DomainGraph";
 import Devices from "./screens/Devices";
 import System from "./screens/System";
 import Updates from "./screens/Updates";
@@ -36,6 +37,7 @@ const GROUPS: [string, [string, string, Screen][]][] = [
   ["Analysis", [
     ["learning", "Learning", Learning],
     ["discovery", "Discovery", Discovery],
+    ["domain-graph", "Domain Graph", DomainGraph],
   ]],
   ["Admin", [
     ["updates", "Updates", Updates],

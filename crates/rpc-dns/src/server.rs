@@ -2,7 +2,7 @@
 
 use crate::cache::Cache;
 use crate::wire::{self, TYPE_A};
-use rpc_route::{Action, Live};
+use rpc_route::{Action, Live, Router};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -39,6 +39,7 @@ impl Suffixes {
 }
 
 pub struct DnsConfig {
+    pub interface: Option<String>,
     pub upstream: Upstream,
     pub fake: SharedFakeIp,
     pub suffixes: Suffixes,
@@ -47,7 +48,10 @@ pub struct DnsConfig {
     pub upstream_timeout: Duration,
     pub proxy_mode: ProxyMode,
     pub proxy_sets: Option<Arc<dyn ProxySets>>,
+    pub strict_dns: Option<Arc<StrictDns>>,
 }
+
+pub type StrictDns = dyn Fn(&str, &[u8]) -> io::Result<Vec<u8>> + Send + Sync;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Policy {
@@ -178,31 +182,69 @@ fn ipset_restore_batch(addresses: &[(IpAddr, u32)]) -> String {
 }
 
 impl DnsConfig {
-    fn policy(&self, name: &str, client: IpAddr) -> Policy {
-        let router = self.router.get();
-        let device = self.router.device(client);
+    fn strict_reply(
+        &self,
+        router: &Router,
+        device: &str,
+        packet: &[u8],
+        question: &wire::Question,
+        client: IpAddr,
+    ) -> Option<Vec<u8>> {
+        if !router.has_egress_rules() {
+            return None;
+        }
+        let (action, _, source) = router.classify_with_source(&rpc_route::RouteContext {
+            interface: self.interface.as_deref(),
+            source_ip: Some(client),
+            device: Some(device),
+            domain: Some(&question.name),
+            network: Some("dns"),
+            ..Default::default()
+        });
+        if source != rpc_route::DecisionSource::Strict {
+            return None;
+        }
+        match action {
+            Action::Strict(node) => {
+                let reply = self
+                    .strict_dns
+                    .as_ref()
+                    .and_then(|dial| dial(&node, packet).ok())
+                    .filter(|reply| {
+                        wire::response_matches(packet, question, reply)
+                            && wire::complete_response(reply, question, false)
+                    });
+                Some(reply.unwrap_or_else(|| wire::servfail(packet, question)))
+            }
+            _ => Some(wire::error_reply(packet, question, 5)),
+        }
+    }
+
+    fn policy(&self, router: &Router, device: &str, name: &str, client: IpAddr) -> Policy {
         let context = rpc_route::RouteContext {
+            interface: self.interface.as_deref(),
             domain: Some(name),
             source_ip: Some(client),
-            device: Some(&device),
+            device: Some(device),
             network: Some("dns"),
             ..rpc_route::RouteContext::default()
         };
-        let explanation = router.route_explain(&context);
-        let effective = explanation.action;
-        let rule = router.domain_rule(name);
-        let overridden = explanation
-            .steps
-            .first()
-            .is_some_and(|step| step.kind == "DEVICE-POLICY");
+        let (effective, rule_index, source) = router.classify_with_source(&context);
+        let explicit_domain = rule_index.is_some_and(|index| router.uses_domain_rule(index))
+            || router.domain_rule(name).is_some();
+        let overridden = matches!(
+            source,
+            rpc_route::DecisionSource::DevicePolicy | rpc_route::DecisionSource::TemporaryOverride
+        );
+
         match &effective {
-            Action::Direct if !overridden && rule.is_none() && self.suffixes.matches(name) => {
+            Action::Direct if !overridden && !explicit_domain && self.suffixes.matches(name) => {
                 Policy::Fake
             }
             Action::Direct => Policy::Forward,
             Action::Outbound(_) if self.proxy_mode == ProxyMode::RealIp => Policy::RealIpProxy,
             Action::Outbound(_) => Policy::Fake,
-            Action::Reject => Policy::Reject,
+            Action::Reject | Action::Drop | Action::Strict(_) => Policy::Reject,
         }
     }
 
@@ -301,9 +343,24 @@ impl Front {
             wire::append_edns(&mut reply, edns, 0);
             return Some(reply);
         }
-        // Use the live rules before consulting the cache. An old DIRECT answer must
-        // never bypass the local policy after a rule is changed to PROXY or REJECT.
-        let policy = self.cfg.policy(&q.name, client.ip());
+        let device = self.cfg.router.device(client.ip());
+        let router = self.cfg.router.get();
+        let Some(_admission) = router.admit() else {
+            return Some(wire::servfail(pkt, &q));
+        };
+        // Keep one admitted snapshot through the upstream exchange and cache update.
+        if let Some(reply) = self
+            .cfg
+            .strict_reply(&router, &device, pkt, &q, client.ip())
+        {
+            let limit = edns.map_or(512, |opt| opt.udp_size);
+            return Some(if !tcp && reply.len() > limit {
+                wire::truncated(pkt, &q, &reply, edns)
+            } else {
+                reply
+            });
+        }
+        let policy = self.cfg.policy(&router, &device, &q.name, client.ip());
         if let Some(reply) = self.cfg.local_reply(policy, pkt, &q, edns, client.ip()) {
             return Some(reply);
         }
@@ -375,11 +432,18 @@ fn fake_reply(cfg: &DnsConfig, pkt: &[u8], q: &wire::Question, client: IpAddr) -
 /// Resolves one query without a shared transport cache.
 pub fn handle(cfg: &DnsConfig, pkt: &[u8]) -> Option<Vec<u8>> {
     let q = wire::parse_query(pkt)?;
+    let client = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let device = cfg.router.device(client);
+    let router = cfg.router.get();
+    let Some(_admission) = router.admit() else {
+        return Some(wire::servfail(pkt, &q));
+    };
+    if let Some(reply) = cfg.strict_reply(&router, &device, pkt, &q, client) {
+        return Some(reply);
+    }
     let edns = wire::query_edns(pkt, &q)?;
-    let policy = cfg.policy(&q.name, std::net::Ipv4Addr::LOCALHOST.into());
-    if let Some(reply) =
-        cfg.local_reply(policy, pkt, &q, edns, std::net::Ipv4Addr::LOCALHOST.into())
-    {
+    let policy = cfg.policy(&router, &device, &q.name, client);
+    if let Some(reply) = cfg.local_reply(policy, pkt, &q, edns, client) {
         return Some(reply);
     }
     let mut reply = forward(cfg, pkt, &q, 0, false)?;
@@ -732,6 +796,7 @@ mod tests {
 
     fn cfg(upstream: SocketAddr, suffixes: &[&str]) -> Arc<DnsConfig> {
         Arc::new(DnsConfig {
+            interface: None,
             upstream: Upstream::Plain(upstream),
             fake: Arc::new(Mutex::new(FakeIp::default())),
             suffixes: Suffixes::new(suffixes.iter().map(|s| s.to_string())),
@@ -740,6 +805,7 @@ mod tests {
             upstream_timeout: Duration::from_millis(500),
             proxy_mode: ProxyMode::FakeIp,
             proxy_sets: None,
+            strict_dns: None,
         })
     }
 
@@ -787,6 +853,119 @@ mod tests {
         let r = handle(&c, &build_query(4, "apple.com", TYPE_A)).unwrap();
         assert_eq!(&r[r.len() - 4..], &[1, 2, 3, 4]);
         assert_eq!(&r[..2], &[0, 4]);
+    }
+
+    #[test]
+    fn mandatory_dns_failures_never_use_plain_upstream_or_fakeip() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        let mut config = cfg(upstream.local_addr().unwrap(), &["*"]);
+        let mut router = rpc_route::Router::all(Action::Direct);
+        router
+            .set_egress_rules(
+                &[rpc_route::EgressRule {
+                    id: "lock".into(),
+                    node: "fixed".into(),
+                    condition: rpc_route::MatchExpression::leaf("MATCH", ""),
+                    block_ipv6: true,
+                }],
+                &rpc_route::Sources::default(),
+            )
+            .unwrap();
+        Arc::get_mut(&mut config).unwrap().router = Live::new(router);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = attempts.clone();
+        Arc::get_mut(&mut config).unwrap().strict_dns = Some(Arc::new(move |node, _| {
+            assert_eq!(node, "fixed");
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(io::ErrorKind::ConnectionRefused.into())
+        }));
+        for id in 1..=3 {
+            let reply = handle(&config, &build_query(id, "protected.test", TYPE_A)).unwrap();
+            assert_eq!(reply[3] & 15, 2);
+            assert_eq!(u16::from_be_bytes([reply[6], reply[7]]), 0);
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            3,
+            "strict DNS must not reuse ordinary cache"
+        );
+        assert_eq!(
+            upstream.recv_from(&mut [0; 512]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn strict_publication_waits_for_inflight_plain_dns_on_both_paths() {
+        for shared_front in [false, true] {
+            let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+            upstream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let config = cfg(upstream.local_addr().unwrap(), &[]);
+            let query = build_query(1, "protected.test", TYPE_A);
+            let worker_config = config.clone();
+            let worker = thread::spawn(move || {
+                if shared_front {
+                    Front {
+                        cfg: worker_config,
+                        mark: 0,
+                        cache: Mutex::new(Cache::new()),
+                        rate: Mutex::new(RateLimit::new()),
+                    }
+                    .answer(&query, "127.0.0.1:1234".parse().unwrap(), false)
+                } else {
+                    handle(&worker_config, &query)
+                }
+            });
+            let mut buffer = [0; 512];
+            let (len, peer) = upstream.recv_from(&mut buffer).unwrap();
+            let question = wire::parse_query(&buffer[..len]).unwrap();
+            let reply = wire::synthetic_reply(
+                &buffer[..len],
+                &question,
+                Some(Ipv4Addr::new(203, 0, 113, 9)),
+                30,
+            );
+            let mut strict = Router::all(Action::Direct);
+            strict
+                .set_egress_rules(
+                    &[rpc_route::EgressRule {
+                        id: "lock".into(),
+                        node: "fixed".into(),
+                        condition: rpc_route::MatchExpression::leaf("MATCH", ""),
+                        block_ipv6: true,
+                    }],
+                    &rpc_route::Sources::default(),
+                )
+                .unwrap();
+            let live = config.router.clone();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let writer = thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                live.set(strict);
+                done_tx.send(()).unwrap();
+            });
+            started_rx.recv().unwrap();
+            let blocked = done_rx.recv_timeout(Duration::from_millis(100)).is_err();
+            upstream.send_to(&reply, peer).unwrap();
+            assert!(worker.join().unwrap().is_some());
+            writer.join().unwrap();
+            assert!(
+                blocked,
+                "strict publication raced an in-flight DNS exchange"
+            );
+
+            upstream.set_nonblocking(true).unwrap();
+            let reply = handle(&config, &build_query(2, "protected.test", TYPE_A)).unwrap();
+            assert_eq!(reply[3] & 15, 2);
+            assert_eq!(
+                upstream.recv_from(&mut buffer).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
     }
 
     #[test]
