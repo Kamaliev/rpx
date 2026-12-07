@@ -82,7 +82,7 @@ def run(binary, tmp, feed, first, second):
     config = tmp / "rpx.conf"
     config.write_text(f"socks 127.0.0.1:{socks}\nadmin-listen 127.0.0.1:{api}\nadmin-token-file token\n"
                       f"subscription feed 1s http://127.0.0.1:{feed.server_port}/private-feed\nrules rules\n")
-    (tmp / "rules").write_text("MATCH,feed\n")
+    (tmp / "rules").write_text("DOMAIN,localhost,feed\nMATCH,REJECT\n")
 
     def members():
         req = urllib.request.Request(f"http://127.0.0.1:{api}/proxies", headers={"Authorization": "Bearer " + token})
@@ -163,7 +163,7 @@ def run(binary, tmp, feed, first, second):
         else:
             raise AssertionError("invalid feed was accepted")
         assert persisted.read_bytes() == before
-    (tmp / "rules").write_text("MATCH,home\n")
+    (tmp / "rules").write_text("DOMAIN,localhost,home\nMATCH,REJECT\n")
     with config.open("a") as out:
         out.write("rules rules\n")
     subprocess.run([binary, "check", str(config)], check=True)
